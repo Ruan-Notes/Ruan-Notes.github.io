@@ -6,44 +6,39 @@ import {
   ChevronLeft,
   ChevronRight,
   Menu,
-  Moon,
-  RefreshCw,
   Search,
+  Settings,
   Sparkles,
-  Sun,
   Type,
-  WifiOff,
 } from 'lucide-react';
-import { load as parseYaml } from 'js-yaml';
 import type {
-  FileEntry,
   NoteDocument,
-  NoteFrontmatter,
-  NoteHeading,
+  ReaderPrefs,
   SubjectEntry,
-  SyncReport,
+  ThemeMode,
   VaultManifest,
 } from './types/vault';
-import { formatNoteTitle, getAllMarkdownEntries, slugifyHeading } from './utils/vaultLinks';
+import { formatHeadingDisplayText, formatNoteTitle } from './utils/vaultLinks';
+import { fetchManifest, fetchNote, syncVault } from './utils/vaultClient';
 import {
-  clearLocalVault,
-  deleteCachedNotes,
-  loadCachedManifest,
-  loadCachedNote,
-  loadLocalVault,
-  saveCachedManifest,
-  saveCachedNote,
-  saveLocalVault,
-} from './utils/offlineStore';
-import { compileMarkdownAsync, getCompiledFromCache, makeNoteCacheKey } from './utils/markdownClient';
+  clearCompiledCache,
+  compileMarkdownAsync,
+  getCompiledFromCache,
+  makeNoteCacheKey,
+} from './utils/markdownClient';
+import { clearMermaidSvgCache } from './components/MermaidDiagram';
 import { VaultSidebar } from './components/VaultSidebar';
 import { MarkdownNoteView } from './components/MarkdownNoteView';
+import { SiteHome } from './components/SiteHome';
 
 const SearchModal = lazy(() =>
   import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
 );
 const CheatsheetDrawer = lazy(() =>
   import('./components/CheatsheetDrawer').then((m) => ({ default: m.CheatsheetDrawer }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 );
 
 const STORAGE_KEYS = {
@@ -54,17 +49,33 @@ const STORAGE_KEYS = {
   readerPrefs: 'ruan_reader_prefs',
 };
 
-interface ReaderPrefs {
-  fontSize: '15px' | '16px' | '17.5px';
-  mathScale: '1' | '1.12' | '1.26';
-  width: 'focused' | 'wide';
-}
+const VALID_THEMES: ReadonlySet<string> = new Set(['light', 'sepia', 'dark', 'amoled']);
+
+const THEME_META_COLORS: Record<ThemeMode, string> = {
+  light: '#ffffff',
+  sepia: '#fbf5e6',
+  dark: '#0b0b0c',
+  amoled: '#000000',
+};
 
 const DEFAULT_READER_PREFS: ReaderPrefs = {
   fontSize: '16px',
   mathScale: '1.12',
   width: 'focused',
+  lineHeight: 'normal',
 };
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEYS.theme);
+    if (stored && VALID_THEMES.has(stored)) {
+      return stored as ThemeMode;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'amoled';
+}
 
 function readReaderPrefs(): ReaderPrefs {
   try {
@@ -81,6 +92,7 @@ function readReaderPrefs(): ReaderPrefs {
           ? parsed.mathScale
           : DEFAULT_READER_PREFS.mathScale,
       width: parsed.width === 'wide' ? 'wide' : 'focused',
+      lineHeight: parsed.lineHeight === 'relaxed' ? 'relaxed' : 'normal',
     };
   } catch {
     return DEFAULT_READER_PREFS;
@@ -98,81 +110,31 @@ function readStringSet(key: string): Set<string> {
   }
 }
 
-function fingerprintString(str: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return `local-${str.length}-${(h >>> 0).toString(36)}`;
-}
-
-function parseLocalMarkdown(notePath: string, rawContent: string): NoteDocument {
-  let frontmatter: NoteFrontmatter = {};
-  let body = rawContent;
-
-  const fmMatch = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (fmMatch) {
-    try {
-      const parsed = parseYaml(fmMatch[1]);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        frontmatter = parsed as NoteFrontmatter;
+function readInitialRoute(): { view: 'home' | 'reader'; hashPath: string | null } {
+  try {
+    const hash = window.location.hash || '';
+    if (hash.startsWith('#/read/')) {
+      const decoded = decodeURIComponent(hash.slice('#/read/'.length));
+      if (decoded) {
+        return { view: 'reader', hashPath: decoded };
       }
-    } catch {
-      frontmatter = {};
     }
-    body = rawContent.slice(fmMatch[0].length);
+  } catch {
+    // Ignore malformed hash
   }
-
-  const headings: NoteHeading[] = [];
-  let inFence = false;
-  for (const line of body.split(/\r?\n/)) {
-    if (/^```/.test(line.trim())) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const m = line.match(/^(#{1,6})\s+(.+?)\s*$/);
-    if (m) {
-      const text = m[2]
-        .replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$2')
-        .replace(/\[\[([^\]]+)\]\]/g, '$1');
-      headings.push({ level: m[1].length, text, slug: slugifyHeading(text) });
-    }
-  }
-
-  const parts = notePath.split('/');
-  const subject = parts.length > 1 ? parts[0] : null;
-  const name = parts[parts.length - 1] || notePath;
-  const words = body.trim().split(/\s+/).filter(Boolean).length;
-
-  return {
-    path: notePath,
-    name,
-    subject,
-    sha256: fingerprintString(rawContent),
-    content: rawContent,
-    body,
-    frontmatter,
-    headings,
-    wordCount: words,
-    readingMinutes: Math.max(1, Math.round(words / 210)),
-  };
+  return { view: 'home', hashPath: null };
 }
 
 export function App() {
-  const [isDark, setIsDark] = useState<boolean>(() => {
-    const stored = localStorage.getItem(STORAGE_KEYS.theme);
-    if (stored === 'dark' || stored === 'light') return stored === 'dark';
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
-  });
+  const initialRoute = useMemo(() => readInitialRoute(), []);
+  const [view, setView] = useState<'home' | 'reader'>(initialRoute.view);
+  const [theme, setTheme] = useState<ThemeMode>(() => readInitialTheme());
+  const isDark = theme === 'dark' || theme === 'amoled';
 
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
   const [manifest, setManifest] = useState<VaultManifest | null>(null);
   const [activePath, setActivePath] = useState<string>(
     () =>
+      initialRoute.hashPath ||
       localStorage.getItem(STORAGE_KEYS.activePath) ||
       'Analog Electronics/01-Diode-Fundamentals-for-Circuit-Analysis.md'
   );
@@ -190,19 +152,13 @@ export function App() {
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-  const [offlineCachingProgress, setOfflineCachingProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
 
   const [cheatsheetOpen, setCheatsheetOpen] = useState(false);
   const [cheatsheetDoc, setCheatsheetDoc] = useState<NoteDocument | null>(null);
   const [cheatsheetLoading, setCheatsheetLoading] = useState(false);
-
-  const [localNotes, setLocalNotes] = useState<Map<string, string> | null>(null);
-  const [localAssetUrls, setLocalAssetUrls] = useState<Record<string, string>>({});
 
   const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => readReaderPrefs());
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
@@ -212,8 +168,8 @@ export function App() {
 
   const readerScrollRef = useRef<HTMLDivElement>(null);
   const displayMenuRef = useRef<HTMLDivElement>(null);
-  const localObjectUrlsRef = useRef<string[]>([]);
   const syncToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionNoteCacheRef = useRef<Map<string, NoteDocument>>(new Map());
 
   const handleNoteRendered = useCallback(() => {
     setRenderVersion((v) => v + 1);
@@ -230,46 +186,35 @@ export function App() {
     }, 5000);
   }, []);
 
-  const revokeLocalAssetUrls = useCallback(() => {
-    for (const url of localObjectUrlsRef.current) {
-      URL.revokeObjectURL(url);
-    }
-    localObjectUrlsRef.current = [];
-  }, []);
-
   useEffect(() => {
     return () => {
-      revokeLocalAssetUrls();
       if (syncToastTimerRef.current) {
         clearTimeout(syncToastTimerRef.current);
       }
     };
-  }, [revokeLocalAssetUrls]);
-
-  // Online / Offline connectivity listeners
-  useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
   }, []);
 
-  // Sync dark class on <html>
+  // Sync data-theme, dark class, and browser theme-color on <html>
   useEffect(() => {
     const root = document.documentElement;
+    root.dataset.theme = theme;
     if (isDark) {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
     }
-    localStorage.setItem(STORAGE_KEYS.theme, isDark ? 'dark' : 'light');
-  }, [isDark]);
+    localStorage.setItem(STORAGE_KEYS.theme, theme);
 
-  // Persist bookmarks & completion
+    let metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!metaTheme) {
+      metaTheme = document.createElement('meta');
+      metaTheme.name = 'theme-color';
+      document.head.appendChild(metaTheme);
+    }
+    metaTheme.content = THEME_META_COLORS[theme];
+  }, [theme, isDark]);
+
+  // Persist bookmarks, completion & active path in browser storage
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.completed, JSON.stringify(Array.from(completedPaths)));
   }, [completedPaths]);
@@ -282,11 +227,38 @@ export function App() {
     localStorage.setItem(STORAGE_KEYS.activePath, activePath);
   }, [activePath]);
 
+  // Keep browser Back/Forward hash navigation synced between Website Home and Reader
+  useEffect(() => {
+    const onHashChange = () => {
+      const hash = window.location.hash || '';
+      if (hash.startsWith('#/read/')) {
+        try {
+          const decoded = decodeURIComponent(hash.slice('#/read/'.length));
+          if (decoded) {
+            setActivePath(decoded);
+            setView('reader');
+            return;
+          }
+        } catch {
+          // Ignore malformed URI
+        }
+      } else if (hash === '' || hash === '#' || hash === '#/') {
+        setView('home');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   // Sync reader typography & formula CSS custom properties
   useEffect(() => {
     const root = document.documentElement;
     root.style.setProperty('--ruan-prose-size', readerPrefs.fontSize);
     root.style.setProperty('--ruan-math-scale', readerPrefs.mathScale);
+    root.style.setProperty(
+      '--ruan-prose-leading',
+      readerPrefs.lineHeight === 'relaxed' ? '1.94' : '1.76'
+    );
     localStorage.setItem(STORAGE_KEYS.readerPrefs, JSON.stringify(readerPrefs));
   }, [readerPrefs]);
 
@@ -302,14 +274,21 @@ export function App() {
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [displayMenuOpen]);
 
-  // Cmd+K / Ctrl+K shortcut for search, Escape to close overlays
+  // Cmd+K / Ctrl+K for search, Cmd+, / Ctrl+, for settings, Escape to close overlays
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSettingsOpen(false);
         setSearchOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        setSearchOpen(false);
+        setDisplayMenuOpen(false);
+        setSettingsOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
+        setSettingsOpen(false);
         setDisplayMenuOpen(false);
       }
     };
@@ -317,100 +296,53 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Hydrate manifest from IndexedDB immediately, then refresh from backend when online
+  // Load vault manifest
   useEffect(() => {
     let cancelled = false;
 
     async function initManifest() {
-      const savedLocal = await loadLocalVault();
-      if (savedLocal && !cancelled) {
-        setLocalNotes(savedLocal.notes);
-        setManifest(savedLocal.manifest);
-        return;
-      }
-
-      const cached = await loadCachedManifest();
-      if (cached && !cancelled) {
-        setManifest(cached);
-      }
-
-      if (!navigator.onLine) {
-        if (!cached && !cancelled) {
-          setNoteError('You are offline and no cached vault was found.');
-        }
-        return;
-      }
-
       try {
-        const resp = await fetch('/api/manifest');
-        if (!resp.ok) throw new Error('Failed to load vault manifest');
-        const data = (await resp.json()) as { manifest: VaultManifest };
+        const nextManifest = await fetchManifest();
         if (!cancelled) {
-          setManifest(data.manifest);
-          await saveCachedManifest(data.manifest);
+          setManifest(nextManifest);
         }
       } catch (err) {
-        if (!cached && !cancelled) {
-          setNoteError(err instanceof Error ? err.message : 'Unable to load vault manifest');
+        if (!cancelled) {
+          setNoteError(err instanceof Error ? err.message : 'Unable to load library catalog');
         }
       }
     }
 
-    initManifest();
+    void initManifest();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  // Load active note using local vault -> IndexedDB cache -> network
+  // Load active note when in Reader mode
   useEffect(() => {
+    if (view !== 'reader') return;
     let cancelled = false;
 
     async function fetchActiveNote() {
       setNoteLoading(true);
       setNoteError(null);
 
-      if (localNotes) {
-        const raw = localNotes.get(activePath);
-        if (raw !== undefined) {
-          if (!cancelled) {
-            setNoteDoc(parseLocalMarkdown(activePath, raw));
-            setNoteLoading(false);
-          }
-          return;
-        }
-      }
-
-      const manifestEntry = manifest
-        ? getAllMarkdownEntries(manifest).find((e) => e.path === activePath)
-        : undefined;
-      const offlineCached = await loadCachedNote(activePath);
-
-      if (
-        offlineCached &&
-        (!navigator.onLine || (manifestEntry && offlineCached.sha256 === manifestEntry.sha256))
-      ) {
-        if (!cancelled) {
-          setNoteDoc(offlineCached);
-          setNoteLoading(false);
-        }
+      const memCached = sessionNoteCacheRef.current.get(activePath);
+      if (memCached) {
+        setNoteDoc(memCached);
+        setNoteLoading(false);
         return;
       }
 
       try {
-        const resp = await fetch(`/api/note?path=${encodeURIComponent(activePath)}`);
-        if (!resp.ok) {
-          throw new Error(`Note not found (${activePath})`);
-        }
-        const doc = (await resp.json()) as NoteDocument;
-        await saveCachedNote(doc);
+        const doc = await fetchNote(activePath, manifest);
+        sessionNoteCacheRef.current.set(activePath, doc);
         if (!cancelled) {
           setNoteDoc(doc);
         }
       } catch (err) {
-        if (offlineCached && !cancelled) {
-          setNoteDoc(offlineCached);
-        } else if (!cancelled) {
+        if (!cancelled) {
           setNoteError(err instanceof Error ? err.message : 'Unable to load note');
           setNoteDoc(null);
         }
@@ -419,11 +351,11 @@ export function App() {
       }
     }
 
-    fetchActiveNote();
+    void fetchActiveNote();
     return () => {
       cancelled = true;
     };
-  }, [activePath, localNotes, manifest]);
+  }, [view, activePath, manifest]);
 
   // Scroll to heading anchor or top after note finishes async compilation
   useEffect(() => {
@@ -453,74 +385,88 @@ export function App() {
     return manifest.subjects.find((s) => s.name === subName) ?? null;
   }, [manifest, activePath]);
 
-  // Load subject cheatsheet when drawer is open (supports offline IndexedDB cache)
+  // Close and clear cheatsheet drawer when switching to a subject/note without a cheatsheet
+  useEffect(() => {
+    if (!currentSubject?.cheatsheet) {
+      setCheatsheetOpen(false);
+      setCheatsheetDoc(null);
+    }
+  }, [currentSubject]);
+
+  // Load subject cheatsheet when drawer is open
   useEffect(() => {
     if (!cheatsheetOpen || !currentSubject?.cheatsheet) {
       return;
     }
     const csPath = currentSubject.cheatsheet.path;
-    const csSha = currentSubject.cheatsheet.sha256;
     let cancelled = false;
 
     async function loadCheatSheet() {
       setCheatsheetLoading(true);
-      if (localNotes && localNotes.has(csPath)) {
-        if (!cancelled) {
-          setCheatsheetDoc(parseLocalMarkdown(csPath, localNotes.get(csPath)!));
-          setCheatsheetLoading(false);
-        }
-        return;
-      }
-
-      const cached = await loadCachedNote(csPath);
-      if (cached && (!navigator.onLine || cached.sha256 === csSha)) {
-        if (!cancelled) {
-          setCheatsheetDoc(cached);
-          setCheatsheetLoading(false);
-        }
+      const memCached = sessionNoteCacheRef.current.get(csPath);
+      if (memCached) {
+        setCheatsheetDoc(memCached);
+        setCheatsheetLoading(false);
         return;
       }
 
       try {
-        const resp = await fetch(`/api/note?path=${encodeURIComponent(csPath)}`);
-        if (resp.ok) {
-          const doc = (await resp.json()) as NoteDocument;
-          await saveCachedNote(doc);
-          if (!cancelled) setCheatsheetDoc(doc);
-        } else if (cached && !cancelled) {
-          setCheatsheetDoc(cached);
-        }
+        const doc = await fetchNote(csPath, manifest);
+        sessionNoteCacheRef.current.set(csPath, doc);
+        if (!cancelled) setCheatsheetDoc(doc);
       } finally {
         if (!cancelled) setCheatsheetLoading(false);
       }
     }
 
-    loadCheatSheet();
+    void loadCheatSheet();
     return () => {
       cancelled = true;
     };
-  }, [cheatsheetOpen, currentSubject, localNotes]);
+  }, [cheatsheetOpen, currentSubject, manifest]);
 
   const navigateToNote = useCallback((path: string, headingSlug?: string) => {
     setActivePath(path);
     setPendingAnchor(headingSlug ?? null);
+    setView('reader');
+    const nextHash = `#/read/${encodeURIComponent(path)}`;
+    if (window.location.hash !== nextHash) {
+      window.history.pushState(null, '', nextHash);
+    }
   }, []);
+
+  const navigateHome = useCallback(() => {
+    setCheatsheetOpen(false);
+    setDisplayMenuOpen(false);
+    setView('home');
+    if (window.location.hash.startsWith('#/read/')) {
+      window.history.pushState(null, '', '#/');
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const handleOpenReader = useCallback(
+    (path?: string) => {
+      navigateToNote(path || activePath);
+    },
+    [activePath, navigateToNote]
+  );
 
   const handleSyncVault = async () => {
     setSyncing(true);
     setSyncMessage(null);
-    revokeLocalAssetUrls();
-    setLocalAssetUrls({});
-    setLocalNotes(null);
-    await clearLocalVault();
+    setCheatsheetDoc(null);
 
     try {
-      const resp = await fetch('/api/sync', { method: 'POST' });
-      if (!resp.ok) throw new Error('Sync failed');
-      const report = (await resp.json()) as SyncReport;
+      const report = await syncVault(manifest);
+      for (const changedPath of [...report.updatedFiles, ...report.removedFiles]) {
+        sessionNoteCacheRef.current.delete(changedPath);
+      }
+      if (report.updatedFiles.length > 0 || report.removedFiles.length > 0) {
+        clearCompiledCache();
+        clearMermaidSvgCache();
+      }
       setManifest(report.manifest);
-      await saveCachedManifest(report.manifest);
-      await deleteCachedNotes([...report.updatedFiles, ...report.removedFiles]);
       const changed = report.updatedFiles.length + report.addedFiles.length;
       flashSyncMessage(
         changed > 0
@@ -528,7 +474,7 @@ export function App() {
           : `Up to date (${report.totalFiles} files checked)`
       );
     } catch {
-      flashSyncMessage('Sync unavailable — using offline cache');
+      flashSyncMessage('Unable to sync with GitHub right now.');
     } finally {
       setSyncing(false);
     }
@@ -538,152 +484,15 @@ export function App() {
     setMobileSidebarOpen(false);
   }, []);
 
-  const handleCacheAllOffline = useCallback(async () => {
-    if (!manifest || offlineCachingProgress) return;
-    const entries = getAllMarkdownEntries(manifest);
-    setOfflineCachingProgress({ done: 0, total: entries.length });
+  const handleResetProgress = useCallback(() => {
+    setBookmarkedPaths(new Set());
+    setCompletedPaths(new Set());
+  }, []);
 
-    let done = 0;
-    const batchSize = 8;
-    try {
-      for (let i = 0; i < entries.length; i += batchSize) {
-        const chunk = entries.slice(i, i + batchSize);
-        await Promise.all(
-          chunk.map(async (entry) => {
-            const existing = await loadCachedNote(entry.path);
-            if (existing && existing.sha256 === entry.sha256) {
-              return;
-            }
-            const resp = await fetch(`/api/note?path=${encodeURIComponent(entry.path)}`);
-            if (resp.ok) {
-              const doc = (await resp.json()) as NoteDocument;
-              await saveCachedNote(doc);
-            }
-          })
-        );
-        done += chunk.length;
-        setOfflineCachingProgress({ done: Math.min(done, entries.length), total: entries.length });
-      }
-      flashSyncMessage(`Saved ${entries.length} notes for offline reading`);
-    } catch {
-      flashSyncMessage('Offline caching paused — check connection');
-    } finally {
-      setOfflineCachingProgress(null);
-    }
-  }, [manifest, offlineCachingProgress, flashSyncMessage]);
-
-  const handleImportLocalFolder = useCallback(async (files: FileList) => {
-    revokeLocalAssetUrls();
-
-    const mdMap = new Map<string, string>();
-    const assetsMap: Record<string, string> = {};
-    const createdUrls: string[] = [];
-    const subjectBuckets = new Map<
-      string,
-      {
-        index: FileEntry | null;
-        cheatsheet: FileEntry | null;
-        chapters: FileEntry[];
-        other_notes: FileEntry[];
-        assets: FileEntry[];
-      }
-    >();
-    const rootDocs: FileEntry[] = [];
-
-    const fileArray = Array.from(files);
-    const firstRel = fileArray[0]?.webkitRelativePath || '';
-    const rootPrefix = firstRel.includes('/') ? firstRel.split('/')[0] + '/' : '';
-
-    for (const file of fileArray) {
-      const rawRel = file.webkitRelativePath || file.name;
-      const relPath = rawRel.startsWith(rootPrefix) ? rawRel.slice(rootPrefix.length) : rawRel;
-      const parts = relPath.split('/');
-      if (parts.some((p) => p.startsWith('.'))) continue;
-
-      const entry: FileEntry = {
-        path: relPath,
-        name: file.name,
-        size_bytes: file.size,
-        sha256: `local-${file.lastModified}`,
-      };
-
-      if (file.name.endsWith('.md')) {
-        const text = await file.text();
-        mdMap.set(relPath, text);
-        if (parts.length === 1) {
-          rootDocs.push(entry);
-        } else {
-          const subjectName = parts[0];
-          if (!subjectBuckets.has(subjectName)) {
-            subjectBuckets.set(subjectName, {
-              index: null,
-              cheatsheet: null,
-              chapters: [],
-              other_notes: [],
-              assets: [],
-            });
-          }
-          const b = subjectBuckets.get(subjectName)!;
-          if (parts.length === 2) {
-            if (file.name === 'INDEX.md') b.index = entry;
-            else if (file.name === 'CHEATSHEET.md') b.cheatsheet = entry;
-            else if (/^\d/.test(file.name)) b.chapters.push(entry);
-            else b.other_notes.push(entry);
-          }
-        }
-      } else if (/\.(png|jpe?g|svg|webp)$/i.test(file.name)) {
-        const objUrl = URL.createObjectURL(file);
-        createdUrls.push(objUrl);
-        assetsMap[relPath] = objUrl;
-        if (parts.length >= 3 && parts[1] === 'assets') {
-          const subjectName = parts[0];
-          if (!subjectBuckets.has(subjectName)) {
-            subjectBuckets.set(subjectName, {
-              index: null,
-              cheatsheet: null,
-              chapters: [],
-              other_notes: [],
-              assets: [],
-            });
-          }
-          subjectBuckets.get(subjectName)!.assets.push(entry);
-        }
-      }
-    }
-
-    localObjectUrlsRef.current = createdUrls;
-
-    const subjects: SubjectEntry[] = Array.from(subjectBuckets.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, b]) => {
-        b.chapters.sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }));
-        b.other_notes.sort((x, y) => x.name.localeCompare(y.name));
-        return { name, ...b };
-      });
-
-    const localManifest: VaultManifest = {
-      vault_name: rootPrefix.replace(/\/$/, '') || 'Local Vault',
-      subject_count: subjects.length,
-      total_chapters: subjects.reduce((sum, s) => sum + s.chapters.length, 0),
-      total_assets: subjects.reduce((sum, s) => sum + s.assets.length, 0),
-      root_docs: rootDocs,
-      subjects,
-      source: 'local',
-      last_synced_at: new Date().toISOString(),
-    };
-
-    setLocalNotes(mdMap);
-    setLocalAssetUrls(assetsMap);
-    setManifest(localManifest);
-    await saveLocalVault(localManifest, mdMap);
-
-    const firstNote =
-      subjects[0]?.chapters[0]?.path || subjects[0]?.index?.path || rootDocs[0]?.path;
-    if (firstNote) {
-      setActivePath(firstNote);
-    }
-    flashSyncMessage(`Loaded local vault (${mdMap.size} notes)`);
-  }, [revokeLocalAssetUrls, flashSyncMessage]);
+  const handleOpenSettings = useCallback(() => {
+    setDisplayMenuOpen(false);
+    setSettingsOpen(true);
+  }, []);
 
   const { prevChapter, nextChapter } = useMemo(() => {
     if (!currentSubject) return { prevChapter: null, nextChapter: null };
@@ -697,7 +506,7 @@ export function App() {
 
   // Idle prefetch & off-thread pre-compile for adjacent chapters and subject cheatsheet
   useEffect(() => {
-    if (noteLoading || !noteDoc) return;
+    if (view !== 'reader' || noteLoading || !noteDoc) return;
     const targets = [
       nextChapter?.path,
       prevChapter?.path,
@@ -711,24 +520,10 @@ export function App() {
       for (const targetPath of targets) {
         if (cancelled) return;
         try {
-          if (localNotes) {
-            const raw = localNotes.get(targetPath);
-            if (raw !== undefined) {
-              const parsed = parseLocalMarkdown(targetPath, raw);
-              if (!getCompiledFromCache(makeNoteCacheKey(parsed.path, parsed.sha256))) {
-                await compileMarkdownAsync(parsed.body, parsed.path, parsed.sha256);
-              }
-            }
-            continue;
-          }
-
-          let doc = await loadCachedNote(targetPath);
-          if (!doc && navigator.onLine) {
-            const resp = await fetch(`/api/note?path=${encodeURIComponent(targetPath)}`);
-            if (resp.ok) {
-              doc = (await resp.json()) as NoteDocument;
-              await saveCachedNote(doc);
-            }
+          let doc = sessionNoteCacheRef.current.get(targetPath);
+          if (!doc) {
+            doc = await fetchNote(targetPath, manifest);
+            sessionNoteCacheRef.current.set(targetPath, doc);
           }
           if (doc && !cancelled && !getCompiledFromCache(makeNoteCacheKey(doc.path, doc.sha256))) {
             await compileMarkdownAsync(doc.body, doc.path, doc.sha256);
@@ -745,9 +540,12 @@ export function App() {
     };
 
     if (typeof win.requestIdleCallback === 'function') {
-      const idleId = win.requestIdleCallback(() => {
-        void runPrefetch();
-      }, { timeout: 1500 });
+      const idleId = win.requestIdleCallback(
+        () => {
+          void runPrefetch();
+        },
+        { timeout: 1500 }
+      );
       return () => {
         cancelled = true;
         win.cancelIdleCallback?.(idleId);
@@ -761,7 +559,7 @@ export function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [noteLoading, noteDoc, activePath, nextChapter, prevChapter, currentSubject, localNotes]);
+  }, [view, noteLoading, noteDoc, activePath, nextChapter, prevChapter, currentSubject]);
 
   const isCompleted = completedPaths.has(activePath);
   const isBookmarked = bookmarkedPaths.has(activePath);
@@ -791,10 +589,14 @@ export function App() {
 
   // Keyboard Alt+ArrowLeft / Alt+ArrowRight navigation between chapters
   useEffect(() => {
+    if (view !== 'reader') return;
     const onKeyNav = (e: KeyboardEvent) => {
       if (!e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
         return;
       }
       if (e.key === 'ArrowLeft' && prevChapter) {
@@ -807,10 +609,11 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyNav);
     return () => window.removeEventListener('keydown', onKeyNav);
-  }, [prevChapter, nextChapter, navigateToNote]);
+  }, [view, prevChapter, nextChapter, navigateToNote]);
 
   // Track active TOC section & scroll-to-top visibility
   useEffect(() => {
+    if (view !== 'reader') return;
     const scroller = readerScrollRef.current;
     if (!scroller) return;
 
@@ -846,113 +649,145 @@ export function App() {
         const el = document.getElementById(h.slug);
         if (el) observer.observe(el);
       }
-    }, 120);
+    }, 50);
 
     return () => {
       clearTimeout(timer);
       observer.disconnect();
       scroller.removeEventListener('scroll', onScroll);
     };
-  }, [tocHeadings, noteLoading, activePath]);
+  }, [view, tocHeadings, noteLoading, activePath, renderVersion]);
+
+  const sharedOverlays = (
+    <>
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SearchModal
+            open={searchOpen}
+            manifest={manifest}
+            onClose={() => setSearchOpen(false)}
+            onSelectHit={(path, headingSlug) => navigateToNote(path, headingSlug)}
+          />
+        </Suspense>
+      )}
+
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            theme={theme}
+            readerPrefs={readerPrefs}
+            manifest={manifest}
+            syncing={syncing}
+            syncMessage={syncMessage}
+            bookmarksCount={bookmarkedPaths.size}
+            completedCount={completedPaths.size}
+            onClose={() => setSettingsOpen(false)}
+            onSelectTheme={setTheme}
+            onUpdateReaderPrefs={setReaderPrefs}
+            onResetReaderPrefs={() => setReaderPrefs(DEFAULT_READER_PREFS)}
+            onSyncVault={handleSyncVault}
+            onResetProgress={handleResetProgress}
+          />
+        </Suspense>
+      )}
+    </>
+  );
+
+  if (view === 'home') {
+    return (
+      <>
+        <SiteHome
+          manifest={manifest}
+          activePath={activePath}
+          theme={theme}
+          completedPaths={completedPaths}
+          bookmarkedPaths={bookmarkedPaths}
+          onSelectTheme={setTheme}
+          onOpenReader={handleOpenReader}
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenSettings={handleOpenSettings}
+        />
+        {sharedOverlays}
+      </>
+    );
+  }
 
   return (
-    <div className="h-screen w-full overflow-hidden flex bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="h-screen w-full overflow-hidden flex ruan-canvas">
       <VaultSidebar
         manifest={manifest}
         activePath={activePath}
         completedPaths={completedPaths}
         bookmarkedPaths={bookmarkedPaths}
         openOnMobile={mobileSidebarOpen}
-        offlineCachingProgress={offlineCachingProgress}
-        isLocalVault={localNotes !== null}
         onCloseMobile={handleCloseMobileSidebar}
         onSelectNote={navigateToNote}
-        onImportLocalFolder={handleImportLocalFolder}
-        onCacheAllOffline={handleCacheAllOffline}
+        onOpenSettings={handleOpenSettings}
+        onGoHome={navigateHome}
       />
 
       <div className="flex-1 min-w-0 flex flex-col h-full">
-        <header className="h-14 shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="h-14 shrink-0 border-b ruan-border ruan-canvas px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
               aria-label="Open navigation"
-              className="lg:hidden p-1.5 -ml-1.5 rounded-md text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="lg:hidden p-1.5 -ml-1.5 rounded-md ruan-text-muted ruan-hover cursor-pointer"
             >
               <Menu className="h-4 w-4" />
             </button>
 
-            <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0">
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0"
+            >
               <button
                 type="button"
-                onClick={() => {
-                  const fallbackRoot =
-                    manifest?.root_docs.find((d) => d.name === 'README.md')?.path ||
-                    manifest?.root_docs[0]?.path ||
-                    manifest?.subjects[0]?.chapters[0]?.path ||
-                    'README.md';
-                  navigateToNote(fallbackRoot);
-                }}
-                className="hidden sm:inline text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white whitespace-nowrap shrink-0"
+                onClick={navigateHome}
+                className="hidden sm:inline ruan-text-muted hover:opacity-80 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {manifest?.vault_name || 'Ruan-Annotations'}
+                Home
               </button>
               {currentSubject && (
                 <>
-                  <span className="hidden sm:inline text-slate-300 dark:text-slate-700">/</span>
+                  <span className="hidden sm:inline ruan-text-subtle">/</span>
                   <button
                     type="button"
                     onClick={() => {
                       if (currentSubject.index) navigateToNote(currentSubject.index.path);
                     }}
-                    className="text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white truncate max-w-[160px] sm:max-w-[220px]"
+                    className="ruan-text-muted hover:opacity-80 truncate max-w-[160px] sm:max-w-[220px] cursor-pointer"
                   >
                     {currentSubject.name}
                   </button>
                 </>
               )}
-              <span className="text-slate-300 dark:text-slate-700">/</span>
-              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+              <span className="ruan-text-subtle">/</span>
+              <span className="font-medium ruan-text-heading truncate">
                 {formatNoteTitle(activePath.split('/').pop() || activePath)}
               </span>
             </nav>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {!isOnline && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
-                <WifiOff className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Offline</span>
-              </span>
-            )}
-
-            {syncMessage && (
-              <span className="hidden xl:inline text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                {syncMessage}
-              </span>
-            )}
-
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs ruan-btn whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Search className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Search</span>
-              <kbd className="hidden md:inline font-mono text-[10px] text-slate-400 dark:text-slate-500">
-                ⌘K
-              </kbd>
+              <kbd className="hidden md:inline font-mono text-[10px] ruan-text-subtle">⌘K</kbd>
             </button>
 
             {currentSubject?.cheatsheet && (
               <button
                 type="button"
                 onClick={() => setCheatsheetOpen((prev) => !prev)}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  cheatsheetOpen
-                    ? 'border-sky-600 bg-sky-600 text-white dark:border-sky-500 dark:bg-sky-500'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  cheatsheetOpen ? 'ruan-btn-active' : 'ruan-btn'
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
@@ -960,28 +795,15 @@ export function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={handleSyncVault}
-              disabled={syncing || !isOnline}
-              title={isOnline ? 'Sync vault with GitHub via SHA diff' : 'Offline — sync disabled'}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span className="hidden md:inline">{syncing ? 'Syncing' : 'Sync'}</span>
-            </button>
-
             <div ref={displayMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => setDisplayMenuOpen((prev) => !prev)}
-                aria-label="Reading display and formula scale"
+                aria-label="Theme, reading display, and formula scale"
                 aria-expanded={displayMenuOpen}
-                title="Adjust text & formula scale"
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  displayMenuOpen
-                    ? 'border-sky-600 bg-sky-50 text-sky-700 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-300'
-                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
+                title="Adjust theme, text & formula scale"
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  displayMenuOpen ? 'ruan-btn-active' : 'ruan-btn'
                 }`}
               >
                 <Type className="h-3.5 w-3.5" />
@@ -989,13 +811,43 @@ export function App() {
               </button>
 
               {displayMenuOpen && (
-                <div className="absolute right-0 mt-2 w-64 rounded-lg border border-slate-200 bg-white p-3.5 shadow-lg z-40 dark:border-slate-800 dark:bg-slate-900">
+                <div className="absolute right-0 mt-2 w-72 rounded-lg border ruan-border ruan-surface p-3.5 shadow-lg z-40">
                   <div className="space-y-3.5">
                     <div>
-                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      <div className="text-[11px] font-semibold ruan-text-muted mb-1.5">Theme</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            ['light', 'Light', '#ffffff', '#d4d4d8'],
+                            ['sepia', 'Warm Read', '#fbf5e6', '#d6c59e'],
+                            ['dark', 'Charcoal Dark', '#141416', '#3f3f46'],
+                            ['amoled', 'Pure Black', '#000000', '#3f3f46'],
+                          ] as const
+                        ).map(([val, label, swatchBg, swatchBorder]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            onClick={() => setTheme(val)}
+                            className={`flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                              theme === val ? 'ruan-btn-active' : 'ruan-btn'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 rounded-sm border shrink-0"
+                              style={{ backgroundColor: swatchBg, borderColor: swatchBorder }}
+                            />
+                            <span className="truncate">{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[11px] font-semibold ruan-text-muted mb-1.5">
                         Formula Scale
                       </div>
-                      <div className="grid grid-cols-3 gap-1 rounded-md bg-slate-100 p-1 dark:bg-slate-800/80">
+                      <div className="grid grid-cols-3 gap-1 rounded-md ruan-track p-1">
                         {(
                           [
                             ['1', '100%'],
@@ -1007,10 +859,10 @@ export function App() {
                             key={val}
                             type="button"
                             onClick={() => setReaderPrefs((p) => ({ ...p, mathScale: val }))}
-                            className={`rounded py-1 text-xs font-medium transition-colors cursor-pointer ${
+                            className={`rounded py-1 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
                               readerPrefs.mathScale === val
-                                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-white'
-                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                                ? 'ruan-seg-active'
+                                : 'ruan-text-muted hover:opacity-80'
                             }`}
                           >
                             {label}
@@ -1020,10 +872,10 @@ export function App() {
                     </div>
 
                     <div>
-                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      <div className="text-[11px] font-semibold ruan-text-muted mb-1.5">
                         Text Size
                       </div>
-                      <div className="grid grid-cols-3 gap-1 rounded-md bg-slate-100 p-1 dark:bg-slate-800/80">
+                      <div className="grid grid-cols-3 gap-1 rounded-md ruan-track p-1">
                         {(
                           [
                             ['15px', 'Compact'],
@@ -1037,8 +889,8 @@ export function App() {
                             onClick={() => setReaderPrefs((p) => ({ ...p, fontSize: val }))}
                             className={`rounded py-1 text-xs font-medium transition-colors cursor-pointer ${
                               readerPrefs.fontSize === val
-                                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-white'
-                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                                ? 'ruan-seg-active'
+                                : 'ruan-text-muted hover:opacity-80'
                             }`}
                           >
                             {label}
@@ -1048,10 +900,10 @@ export function App() {
                     </div>
 
                     <div>
-                      <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      <div className="text-[11px] font-semibold ruan-text-muted mb-1.5">
                         Column Width
                       </div>
-                      <div className="grid grid-cols-2 gap-1 rounded-md bg-slate-100 p-1 dark:bg-slate-800/80">
+                      <div className="grid grid-cols-2 gap-1 rounded-md ruan-track p-1">
                         {(
                           [
                             ['focused', 'Focused'],
@@ -1064,14 +916,25 @@ export function App() {
                             onClick={() => setReaderPrefs((p) => ({ ...p, width: val }))}
                             className={`rounded py-1 text-xs font-medium transition-colors cursor-pointer ${
                               readerPrefs.width === val
-                                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-white'
-                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                                ? 'ruan-seg-active'
+                                : 'ruan-text-muted hover:opacity-80'
                             }`}
                           >
                             {label}
                           </button>
                         ))}
                       </div>
+                    </div>
+
+                    <div className="pt-2 border-t ruan-border">
+                      <button
+                        type="button"
+                        onClick={handleOpenSettings}
+                        className="w-full flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ruan-btn cursor-pointer"
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        <span>All Settings</span>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1080,11 +943,12 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setIsDark((prev) => !prev)}
-              aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white shrink-0 cursor-pointer"
+              onClick={handleOpenSettings}
+              aria-label="Open Settings"
+              title="Settings (⌘,)"
+              className="rounded-md p-1.5 ruan-btn shrink-0 cursor-pointer"
             >
-              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              <Settings className="h-4 w-4" />
             </button>
           </div>
         </header>
@@ -1103,31 +967,31 @@ export function App() {
               >
                 {noteLoading ? (
                   <div className="space-y-4 py-4">
-                    <div className="h-4 w-48 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
-                    <div className="h-9 w-3/4 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
-                    <div className="h-4 w-full rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
-                    <div className="h-4 w-5/6 rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
-                    <div className="h-40 w-full rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
+                    <div className="h-4 w-48 rounded ruan-track animate-pulse" />
+                    <div className="h-9 w-3/4 rounded ruan-track animate-pulse" />
+                    <div className="h-4 w-full rounded ruan-surface-muted animate-pulse" />
+                    <div className="h-4 w-5/6 rounded ruan-surface-muted animate-pulse" />
+                    <div className="h-40 w-full rounded ruan-surface-muted animate-pulse" />
                   </div>
                 ) : noteError ? (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 dark:border-slate-800 dark:bg-slate-900/50">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  <div className="rounded-lg border ruan-border ruan-surface-muted p-6">
+                    <h2 className="text-base font-semibold ruan-text-heading">
                       Unable to load note
                     </h2>
-                    <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{noteError}</p>
+                    <p className="mt-1 text-sm ruan-text-muted">{noteError}</p>
                     <button
                       type="button"
-                      onClick={() => navigateToNote('README.md')}
-                      className="mt-4 rounded-md bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                      onClick={navigateHome}
+                      className="mt-4 rounded-md px-3.5 py-2 text-xs font-medium ruan-btn cursor-pointer"
                     >
-                      Return to Vault Overview
+                      Return to Homepage
                     </button>
                   </div>
                 ) : noteDoc ? (
                   <>
-                    <div className="mb-6 pb-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        <span>{noteDoc.subject || 'Vault Root'}</span>
+                    <div className="mb-6 pb-4 border-b ruan-border flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 text-xs ruan-text-muted tabular-nums">
+                        <span>{noteDoc.subject || 'Library Root'}</span>
                         {noteDoc.frontmatter.topic !== undefined && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1153,7 +1017,7 @@ export function App() {
                           className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                             isBookmarked
                               ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-300'
-                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                              : 'ruan-btn'
                           }`}
                         >
                           <Bookmark className="h-3.5 w-3.5" />
@@ -1166,7 +1030,7 @@ export function App() {
                           className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                             isCompleted
                               ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/50 dark:text-emerald-300'
-                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                              : 'ruan-btn'
                           }`}
                         >
                           <Check className="h-3.5 w-3.5" />
@@ -1181,25 +1045,22 @@ export function App() {
                       sha256={noteDoc.sha256}
                       manifest={manifest}
                       isDark={isDark}
-                      localAssetUrls={localAssetUrls}
                       onNavigateNote={navigateToNote}
                       onRendered={handleNoteRendered}
                     />
 
                     {(prevChapter || nextChapter) && (
-                      <div className="mt-12 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                      <div className="mt-12 pt-6 border-t ruan-border flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                         {prevChapter ? (
                           <button
                             type="button"
                             onClick={() => navigateToNote(prevChapter.path)}
-                            className="flex items-center gap-2 rounded-lg border border-slate-200 px-4 py-3 text-left hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                            className="flex items-center gap-2 rounded-lg px-4 py-3 text-left ruan-btn cursor-pointer"
                           >
-                            <ChevronLeft className="h-4 w-4 text-slate-400 shrink-0" />
+                            <ChevronLeft className="h-4 w-4 ruan-text-subtle shrink-0" />
                             <div className="min-w-0">
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                Previous Chapter
-                              </div>
-                              <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                              <div className="text-[11px] ruan-text-muted">Previous Chapter</div>
+                              <div className="text-sm font-medium ruan-text-heading truncate">
                                 {formatNoteTitle(prevChapter.name)}
                               </div>
                             </div>
@@ -1212,17 +1073,15 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => navigateToNote(nextChapter.path)}
-                            className="flex items-center justify-end gap-2 rounded-lg border border-slate-200 px-4 py-3 text-right hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                            className="flex items-center justify-end gap-2 rounded-lg px-4 py-3 text-right ruan-btn cursor-pointer"
                           >
                             <div className="min-w-0">
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                Next Chapter
-                              </div>
-                              <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                              <div className="text-[11px] ruan-text-muted">Next Chapter</div>
+                              <div className="text-sm font-medium ruan-text-heading truncate">
                                 {formatNoteTitle(nextChapter.name)}
                               </div>
                             </div>
-                            <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                            <ChevronRight className="h-4 w-4 ruan-text-subtle shrink-0" />
                           </button>
                         )}
                       </div>
@@ -1234,10 +1093,8 @@ export function App() {
               {tocHeadings.length > 0 && !cheatsheetOpen && (
                 <aside className="hidden xl:block w-[220px] shrink-0">
                   <div className="sticky top-6 max-h-[calc(100vh-7rem)] overflow-y-auto pr-1">
-                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 mb-3">
-                      On This Page
-                    </div>
-                    <ul className="space-y-1.5 border-l border-slate-200 dark:border-slate-800 pl-3 text-xs">
+                    <div className="text-xs font-semibold ruan-text-heading mb-3">On This Page</div>
+                    <ul className="space-y-1.5 border-l ruan-border pl-3 text-xs">
                       {tocHeadings.map((h, idx) => {
                         const isActive = activeHeadingSlug === h.slug;
                         return (
@@ -1253,13 +1110,13 @@ export function App() {
                                 h.level === 3 ? 'pl-2.5' : 'font-medium'
                               } ${
                                 isActive
-                                  ? 'text-sky-700 dark:text-sky-400 font-semibold'
+                                  ? 'ruan-accent-text font-semibold'
                                   : h.level === 3
-                                    ? 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                                    : 'text-slate-700 hover:text-sky-700 dark:text-slate-300 dark:hover:text-sky-400'
+                                    ? 'ruan-text-muted hover:opacity-80'
+                                    : 'ruan-text hover:opacity-80'
                               }`}
                             >
-                              {h.text}
+                              {formatHeadingDisplayText(h.text)}
                             </button>
                           </li>
                         );
@@ -1277,7 +1134,7 @@ export function App() {
               onClick={() => readerScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
               aria-label="Back to top"
               title="Back to top"
-              className="fixed bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white/95 px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+              className="fixed bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shadow-sm ruan-btn cursor-pointer"
             >
               <ArrowUp className="h-3.5 w-3.5" />
               <span>Top</span>
@@ -1293,7 +1150,6 @@ export function App() {
                 loading={cheatsheetLoading}
                 manifest={manifest}
                 isDark={isDark}
-                localAssetUrls={localAssetUrls}
                 onClose={() => setCheatsheetOpen(false)}
                 onOpenFullPage={(path) => {
                   setCheatsheetOpen(false);
@@ -1306,17 +1162,7 @@ export function App() {
         </div>
       </div>
 
-      {searchOpen && (
-        <Suspense fallback={null}>
-          <SearchModal
-            open={searchOpen}
-            manifest={manifest}
-            localNotes={localNotes}
-            onClose={() => setSearchOpen(false)}
-            onSelectHit={(path, headingSlug) => navigateToNote(path, headingSlug)}
-          />
-        </Suspense>
-      )}
+      {sharedOverlays}
     </div>
   );
 }

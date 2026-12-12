@@ -3,24 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
     <title>Ruan Annotations Reader</title>
     <meta
       name="description"
-      content="Offline-first engineering study reader for Obsidian vaults with WikiLinks, KaTeX math, Mermaid diagrams, cheatsheets, and GitHub SHA sync."
+      content="Engineering study notes website for Ruan-Annotations with WikiLinks, KaTeX math, Mermaid diagrams, formula cheat sheets, and GitHub SHA sync."
     />
     <meta property="og:title" content="Ruan Annotations Reader" />
     <meta
       property="og:description"
-      content="Offline-first engineering study reader for Obsidian vaults with WikiLinks, KaTeX math, Mermaid diagrams, cheatsheets, and GitHub SHA sync."
+      content="Engineering study notes website for Ruan-Annotations with WikiLinks, KaTeX math, Mermaid diagrams, formula cheat sheets, and GitHub SHA sync."
     />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Public+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script src="./theme-init.js"></script>
   </head>
-  <body class="bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

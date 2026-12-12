@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  buildManifestFromTree,
+  extractNoteHeadings,
+  formatHeadingDisplayText,
   formatNoteTitle,
+  parseNoteDocument,
   preprocessObsidianMarkdown,
   resolveAssetRelativePath,
   resolveWikiLinkTarget,
@@ -215,4 +219,95 @@ test('compileMarkdownToSections handles Obsidian multi-line aligned/array math, 
   assert.equal(figs.length, 1);
   assert.equal(figs[0].src, '');
 });
+
+test('extractNoteHeadings matches compiled DOM heading IDs for math and duplicate headings', () => {
+  const md = [
+    '# Overview',
+    '',
+    '## Standard Values of Thermal Voltage $V_T$',
+    'Text',
+    '### Circuit Operation',
+    'Part 1',
+    '### Circuit Operation',
+    'Part 2',
+    '## $E = mc^2$',
+    'Pure math heading',
+  ].join('\n');
+
+  const headings = extractNoteHeadings(md);
+  const sections = compileMarkdownToSections(md, 'Analog Electronics/03-Rectifiers.md');
+  const html = sections
+    .flatMap((s) => s.blocks.filter((b) => b.kind === 'html').map((b) => b.html))
+    .join('\n');
+  const domIds = [...html.matchAll(/<h[1-6][^>]*\sid="([^"]+)"/g)].map((m) => m[1]);
+
+  assert.deepEqual(
+    headings.map((h) => h.slug),
+    domIds
+  );
+  assert.deepEqual(domIds, [
+    'overview',
+    'standard-values-of-thermal-voltage',
+    'circuit-operation',
+    'circuit-operation-2',
+    'section',
+  ]);
+
+  assert.equal(
+    formatHeadingDisplayText('Role of the Ideality Factor $\\eta$ and $V_\\gamma$'),
+    'Role of the Ideality Factor η and V_γ'
+  );
+  assert.equal(
+    formatHeadingDisplayText('Standard Values of Thermal Voltage $V_T$'),
+    'Standard Values of Thermal Voltage V_T'
+  );
+});
+
+test('buildManifestFromTree and parseNoteDocument safely organize notes, assets, and frontmatter for static Pages mode', () => {
+  const manifest = buildManifestFromTree(
+    [
+      { path: '.obsidian/app.json', mode: '100644', type: 'blob', sha: 'ignore1' },
+      { path: 'README.md', mode: '100644', type: 'blob', sha: 'sha-readme', size: 120 },
+      { path: 'Analog Electronics/INDEX.md', mode: '100644', type: 'blob', sha: 'sha-idx', size: 80 },
+      { path: 'Analog Electronics/CHEATSHEET.md', mode: '100644', type: 'blob', sha: 'sha-cs', size: 90 },
+      { path: 'Analog Electronics/10-OpAmp.md', mode: '100644', type: 'blob', sha: 'sha-10', size: 500 },
+      { path: 'Analog Electronics/02-Diodes.md', mode: '100644', type: 'blob', sha: 'sha-02', size: 400 },
+      { path: 'Analog Electronics/assets/Figure-1.png', mode: '100644', type: 'blob', sha: 'sha-fig', size: 2048 },
+    ],
+    'Ruan-Annotations'
+  );
+
+  assert.equal(manifest.subject_count, 1);
+  assert.equal(manifest.total_chapters, 2);
+  assert.equal(manifest.total_assets, 1);
+  assert.equal(manifest.subjects[0].chapters[0].name, '02-Diodes.md');
+  assert.equal(manifest.subjects[0].chapters[1].name, '10-OpAmp.md');
+
+  const rawMd = [
+    '---',
+    'subject: "Analog Electronics"',
+    'topic: 2',
+    '__proto__: polluted',
+    'tags:',
+    '  - ec',
+    '  - diodes',
+    '---',
+    '',
+    '# Diode Circuits',
+    '',
+    '## 2.1 Load Line',
+    'Current and voltage.',
+  ].join('\n');
+
+  const doc = parseNoteDocument('Analog Electronics/02-Diodes.md', rawMd, 'sha-02');
+  assert.equal(doc.subject, 'Analog Electronics');
+  assert.equal(doc.frontmatter.subject, 'Analog Electronics');
+  assert.equal(doc.frontmatter.topic, 2);
+  assert.deepEqual(doc.frontmatter.tags, ['ec', 'diodes']);
+  assert.equal(Object.prototype.hasOwnProperty.call(doc.frontmatter, '__proto__'), false);
+  assert.equal(doc.headings.length, 2);
+  assert.equal(doc.headings[1].slug, '21-load-line');
+});
+
+
 

@@ -21,7 +21,7 @@ export interface VaultManifest {
   total_assets: number;
   root_docs: FileEntry[];
   subjects: SubjectEntry[];
-  source?: 'github' | 'bundled' | 'local';
+  source?: 'github' | 'bundled';
   last_synced_at?: string;
 }
 
@@ -71,3 +71,13 @@ export interface SyncReport {
   totalFiles: number;
   manifest: VaultManifest;
 }
+
+export type ThemeMode = 'light' | 'sepia' | 'dark' | 'amoled';
+
+export interface ReaderPrefs {
+  fontSize: '15px' | '16px' | '17.5px';
+  mathScale: '1' | '1.12' | '1.26';
+  width: 'focused' | 'wide';
+  lineHeight: 'normal' | 'relaxed';
+}
+

@@ -1,11 +1,13 @@
 import type { CompiledSection } from './markdownCompiler';
 import type { CompileWorkerRequest, CompileWorkerResponse } from '../workers/markdown.worker';
 
-const MAX_COMPILED_CACHE = 45;
+const MAX_COMPILED_CACHE =
+  typeof window !== 'undefined' && window.innerWidth < 1024 ? 16 : 36;
 const compiledCache = new Map<string, CompiledSection[]>();
 
 let workerInstance: Worker | null = null;
 let workerDisabled = false;
+let visibilityHookAttached = false;
 let nextRequestId = 1;
 const pendingRequests = new Map<
   number,
@@ -17,6 +19,17 @@ const pendingRequests = new Map<
     reject: (err: Error) => void;
   }
 >();
+
+function attachVisibilityCleanup(): void {
+  if (visibilityHookAttached || typeof document === 'undefined') return;
+  visibilityHookAttached = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && workerInstance && pendingRequests.size === 0) {
+      workerInstance.terminate();
+      workerInstance = null;
+    }
+  });
+}
 
 async function compileOnMainThread(
   markdown: string,
@@ -36,6 +49,7 @@ function getWorker(): Worker | null {
       workerInstance = new Worker(new URL('../workers/markdown.worker.ts', import.meta.url), {
         type: 'module',
       });
+      attachVisibilityCleanup();
     } catch {
       workerDisabled = true;
       return null;
@@ -81,6 +95,10 @@ export function getCompiledFromCache(cacheKey: string): CompiledSection[] | null
   compiledCache.delete(cacheKey);
   compiledCache.set(cacheKey, hit);
   return hit;
+}
+
+export function clearCompiledCache(): void {
+  compiledCache.clear();
 }
 
 function setCompiledCache(cacheKey: string, sections: CompiledSection[]): void {

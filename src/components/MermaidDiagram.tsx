@@ -6,8 +6,12 @@ interface MermaidDiagramProps {
 }
 
 let initializedTheme: string | null = null;
-const MAX_SVG_CACHE = 120;
+const MAX_SVG_CACHE = typeof window !== 'undefined' && window.innerWidth < 1024 ? 40 : 100;
 const svgCache = new Map<string, string>();
+
+export function clearMermaidSvgCache(): void {
+  svgCache.clear();
+}
 
 function hashString(str: string): string {
   let h = 2166136261;
@@ -31,7 +35,7 @@ function setCachedSvg(key: string, svg: string): void {
 export const MermaidDiagram = memo(function MermaidDiagram({ code, isDark }: MermaidDiagramProps) {
   const rawId = useId();
   const diagramId = `mermaid-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-  const targetTheme = isDark ? 'dark' : 'neutral';
+  const targetTheme = isDark ? 'mono-dark' : 'mono-light';
   const cacheKey = `${hashString(code)}:${targetTheme}`;
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -93,13 +97,40 @@ export const MermaidDiagram = memo(function MermaidDiagram({ code, isDark }: Mer
           mermaid.initialize({
             startOnLoad: false,
             securityLevel: 'strict',
-            theme: targetTheme,
+            theme: 'base',
             fontFamily: 'Public Sans, system-ui, sans-serif',
+            themeVariables: isDark
+              ? {
+                  darkMode: true,
+                  background: '#000000',
+                  mainBkg: '#060607',
+                  primaryColor: '#0e0e11',
+                  primaryTextColor: '#f4f4f5',
+                  primaryBorderColor: '#3f3f46',
+                  secondaryColor: '#000000',
+                  tertiaryColor: '#141416',
+                  lineColor: '#a1a1aa',
+                  textColor: '#f4f4f5',
+                }
+              : {
+                  darkMode: false,
+                  background: '#ffffff',
+                  mainBkg: '#fafafa',
+                  primaryColor: '#f4f4f5',
+                  primaryTextColor: '#18181b',
+                  primaryBorderColor: '#71717a',
+                  secondaryColor: '#ffffff',
+                  tertiaryColor: '#efefef',
+                  lineColor: '#52525b',
+                  textColor: '#18181b',
+                },
           });
           initializedTheme = targetTheme;
         }
 
-        const { svg: renderedSvg } = await mermaid.render(diagramId, code.trim());
+        const { svg: rawSvg } = await mermaid.render(diagramId, code.trim());
+        const { sanitizeSvgMarkup } = await import('../utils/security');
+        const renderedSvg = sanitizeSvgMarkup(rawSvg);
         setCachedSvg(cacheKey, renderedSvg);
         if (!cancelled) {
           setSvg(renderedSvg);
@@ -121,30 +152,30 @@ export const MermaidDiagram = memo(function MermaidDiagram({ code, isDark }: Mer
   return (
     <div
       ref={containerRef}
-      className="my-6 rounded-lg border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/50 overflow-hidden"
+      className="my-6 rounded-lg border ruan-border ruan-surface-muted overflow-hidden"
     >
-      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+      <div className="flex items-center justify-between px-4 py-2 border-b ruan-border text-xs ruan-text-muted">
         <span>Concept Map</span>
         <button
           type="button"
           onClick={() => setShowSource((prev) => !prev)}
-          className="font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+          className="font-medium ruan-text hover:opacity-80 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
         >
           {showSource ? 'View Diagram' : 'View Source'}
         </button>
       </div>
 
       {showSource || error ? (
-        <pre className="p-4 text-xs font-mono text-slate-700 dark:text-slate-300 overflow-x-auto leading-relaxed">
+        <pre className="p-4 text-xs font-mono ruan-text overflow-x-auto leading-relaxed">
           <code>{code}</code>
         </pre>
       ) : svg ? (
         <div
-          className="p-4 overflow-x-auto flex justify-center [&_svg]:max-w-full [&_svg]:h-auto"
+          className="ruan-mermaid p-4 overflow-x-auto flex justify-center [&_svg]:max-w-full [&_svg]:h-auto"
           dangerouslySetInnerHTML={{ __html: svg }}
         />
       ) : (
-        <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+        <div className="p-6 text-center text-xs ruan-text-muted">
           Rendering diagram...
         </div>
       )}

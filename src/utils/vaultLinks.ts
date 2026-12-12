@@ -1,15 +1,122 @@
-import type { FileEntry, VaultManifest } from '../types/vault';
+import type {
+  FileEntry,
+  NoteDocument,
+  NoteFrontmatter,
+  NoteHeading,
+  SubjectEntry,
+  VaultManifest,
+} from '../types/vault';
 
 export function slugifyHeading(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[`*_~]/g, '')
     .replace(/\$+[^$]*\$+/g, '')
     .replace(/[^\w\s-]/g, '')
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
+}
+
+export class HeadingSlugger {
+  private readonly counts = new Map<string, number>();
+
+  next(rawText: string): string {
+    const base = slugifyHeading(rawText) || 'section';
+    const seen = this.counts.get(base) ?? 0;
+    this.counts.set(base, seen + 1);
+    return seen === 0 ? base : `${base}-${seen + 1}`;
+  }
+}
+
+export function extractNoteHeadings(body: string): NoteHeading[] {
+  const headings: NoteHeading[] = [];
+  const slugger = new HeadingSlugger();
+  let inCodeFence = false;
+  let inDisplayMath = false;
+
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!inDisplayMath && /^(```|~~~)/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) continue;
+
+    if (inDisplayMath) {
+      if (/\$\$\s*$/.test(trimmed)) {
+        inDisplayMath = false;
+      }
+      continue;
+    }
+
+    if (/^\s*(?:>\s*)*(?:(?:[-*+]|\d+\.)\s+)?\$\$/.test(line) && !/\$\$[^$\n]+\$\$\s*$/.test(line)) {
+      inDisplayMath = true;
+      continue;
+    }
+
+    const m = line.match(/^(#{1,6})\s+(.+?)\s*$/);
+    if (m) {
+      const cleanedRaw = m[2].replace(/\s+#+\s*$/, '');
+      const text = cleanedRaw
+        .replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$2')
+        .replace(/\[\[([^\]]+)\]\]/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+      headings.push({
+        level: m[1].length,
+        text,
+        slug: slugger.next(text),
+      });
+    }
+  }
+
+  return headings;
+}
+
+const LATEX_DISPLAY_SYMBOLS: ReadonlyArray<[RegExp, string]> = [
+  [/\\text\{([^}]*)\}/g, '$1'],
+  [/\\mathrm\{([^}]*)\}/g, '$1'],
+  [/\\mathbf\{([^}]*)\}/g, '$1'],
+  [/\\eta\b/g, 'η'],
+  [/\\gamma\b/g, 'γ'],
+  [/\\alpha\b/g, 'α'],
+  [/\\beta\b/g, 'β'],
+  [/\\omega\b/g, 'ω'],
+  [/\\Omega\b/g, 'Ω'],
+  [/\\Delta\b/g, 'Δ'],
+  [/\\delta\b/g, 'δ'],
+  [/\\theta\b/g, 'θ'],
+  [/\\lambda\b/g, 'λ'],
+  [/\\mu\b/g, 'μ'],
+  [/\\pi\b/g, 'π'],
+  [/\\phi\b/g, 'φ'],
+  [/\\sigma\b/g, 'σ'],
+  [/\\tau\b/g, 'τ'],
+  [/\\times\b/g, '×'],
+  [/\\cdot\b/g, '·'],
+  [/\\pm\b/g, '±'],
+  [/\\approx\b/g, '≈'],
+  [/\\le\b/g, '≤'],
+  [/\\ge\b/g, '≥'],
+  [/\\infty\b/g, '∞'],
+];
+
+/**
+ * Formats a Markdown heading for clean sidebar TOC display without raw LaTeX dollar signs.
+ */
+export function formatHeadingDisplayText(raw: string): string {
+  return raw
+    .replace(/\$([^$]+)\$/g, (_m, inner: string) => {
+      let cleaned = inner;
+      for (const [pattern, replacement] of LATEX_DISPLAY_SYMBOLS) {
+        cleaned = cleaned.replace(pattern, replacement);
+      }
+      return cleaned.replace(/[{}]/g, '').replace(/\\([a-zA-Z]+)/g, '$1').trim();
+    })
+    .replace(/[*`]/g, '')
+    .trim();
 }
 
 export function formatNoteTitle(fileName: string): string {
@@ -30,6 +137,209 @@ export function getAllMarkdownEntries(manifest: VaultManifest): FileEntry[] {
     entries.push(...subject.chapters, ...subject.other_notes);
   }
   return entries;
+}
+
+export function listAllAssetEntries(manifest: VaultManifest): FileEntry[] {
+  const entries: FileEntry[] = [];
+  for (const subject of manifest.subjects) {
+    entries.push(...subject.assets);
+  }
+  return entries;
+}
+
+export interface GitTreeItem {
+  path: string;
+  mode: string;
+  type: 'blob' | 'tree';
+  sha: string;
+  size?: number;
+}
+
+const IGNORE_TREE_DIRS = new Set(['.git', '.obsidian', '.trash']);
+
+export function buildManifestFromTree(
+  items: GitTreeItem[],
+  vaultName = 'Ruan-Annotations'
+): VaultManifest {
+  const blobs = items.filter((item) => item.type === 'blob');
+  const rootDocs: FileEntry[] = [];
+  const subjectMap = new Map<
+    string,
+    {
+      index: FileEntry | null;
+      cheatsheet: FileEntry | null;
+      chapters: FileEntry[];
+      other_notes: FileEntry[];
+      assets: FileEntry[];
+    }
+  >();
+
+  for (const blob of blobs) {
+    const parts = blob.path.split('/');
+    if (parts.some((p) => IGNORE_TREE_DIRS.has(p))) continue;
+
+    const fileName = parts[parts.length - 1];
+    if (fileName.startsWith('.')) continue;
+
+    const entry: FileEntry = {
+      path: blob.path,
+      name: fileName,
+      size_bytes: blob.size ?? 0,
+      sha256: blob.sha,
+    };
+
+    if (parts.length === 1) {
+      if (fileName.endsWith('.md')) {
+        rootDocs.push(entry);
+      }
+      continue;
+    }
+
+    const subjectName = parts[0];
+    if (!subjectMap.has(subjectName)) {
+      subjectMap.set(subjectName, {
+        index: null,
+        cheatsheet: null,
+        chapters: [],
+        other_notes: [],
+        assets: [],
+      });
+    }
+    const bucket = subjectMap.get(subjectName)!;
+
+    if (parts.length === 2 && fileName.endsWith('.md')) {
+      if (fileName === 'INDEX.md') {
+        bucket.index = entry;
+      } else if (fileName === 'CHEATSHEET.md') {
+        bucket.cheatsheet = entry;
+      } else if (/^\d/.test(fileName)) {
+        bucket.chapters.push(entry);
+      } else {
+        bucket.other_notes.push(entry);
+      }
+    } else if (parts[1] === 'assets' && parts.length === 3) {
+      bucket.assets.push(entry);
+    }
+  }
+
+  rootDocs.sort((a, b) => a.name.localeCompare(b.name));
+
+  const subjects: SubjectEntry[] = Array.from(subjectMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, bucket]) => {
+      bucket.chapters.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      bucket.other_notes.sort((a, b) => a.name.localeCompare(b.name));
+      bucket.assets.sort((a, b) => a.name.localeCompare(b.name));
+      return {
+        name,
+        index: bucket.index,
+        cheatsheet: bucket.cheatsheet,
+        chapters: bucket.chapters,
+        other_notes: bucket.other_notes,
+        assets: bucket.assets,
+      };
+    });
+
+  return {
+    vault_name: vaultName,
+    subject_count: subjects.length,
+    total_chapters: subjects.reduce((sum, s) => sum + s.chapters.length, 0),
+    total_assets: subjects.reduce((sum, s) => sum + s.assets.length, 0),
+    root_docs: rootDocs,
+    subjects,
+    source: 'github',
+    last_synced_at: new Date().toISOString(),
+  };
+}
+
+function unquoteScalar(val: string): string {
+  const trimmed = val.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseSimpleFrontmatter(yamlBlock: string): NoteFrontmatter {
+  const fm: NoteFrontmatter = {};
+  let currentListKey: string | null = null;
+
+  for (const rawLine of yamlBlock.split(/\r?\n/)) {
+    const listMatch = rawLine.match(/^\s*-\s+(.+?)\s*$/);
+    if (listMatch && currentListKey) {
+      const existing = Array.isArray(fm[currentListKey]) ? (fm[currentListKey] as string[]) : [];
+      existing.push(unquoteScalar(listMatch[1]));
+      fm[currentListKey] = existing;
+      continue;
+    }
+
+    const kvMatch = rawLine.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kvMatch) {
+      currentListKey = null;
+      continue;
+    }
+
+    const key = kvMatch[1];
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      currentListKey = null;
+      continue;
+    }
+
+    const rawVal = kvMatch[2].trim();
+    if (!rawVal) {
+      currentListKey = key;
+      fm[key] = [];
+      continue;
+    }
+
+    currentListKey = null;
+    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+      fm[key] = rawVal
+        .slice(1, -1)
+        .split(',')
+        .map((item) => unquoteScalar(item))
+        .filter(Boolean);
+    } else if (/^\d+$/.test(rawVal)) {
+      fm[key] = Number(rawVal);
+    } else {
+      fm[key] = unquoteScalar(rawVal);
+    }
+  }
+
+  return fm;
+}
+
+export function parseNoteDocument(notePath: string, rawContent: string, sha: string): NoteDocument {
+  let frontmatter: NoteFrontmatter = {};
+  let body = rawContent;
+
+  const fmMatch = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (fmMatch) {
+    frontmatter = parseSimpleFrontmatter(fmMatch[1]);
+    body = rawContent.slice(fmMatch[0].length);
+  }
+
+  const headings = extractNoteHeadings(body);
+  const parts = notePath.split('/');
+  const subject = parts.length > 1 ? parts[0] : null;
+  const name = parts[parts.length - 1] || notePath;
+  const words = body.trim().split(/\s+/).filter(Boolean).length;
+
+  return {
+    path: notePath,
+    name,
+    subject,
+    sha256: sha,
+    content: rawContent,
+    body,
+    frontmatter,
+    headings,
+    wordCount: words,
+    readingMinutes: Math.max(1, Math.round(words / 210)),
+  };
 }
 
 export function resolveAssetRelativePath(rawSrc: string, currentNotePath: string): string {

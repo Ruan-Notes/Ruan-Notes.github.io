@@ -6,10 +6,12 @@ import remarkRehype from 'remark-rehype';
 import rehypeKatex from 'rehype-katex';
 import rehypeStringify from 'rehype-stringify';
 import {
+  HeadingSlugger,
   preprocessObsidianMarkdown,
   resolveAssetRelativePath,
   slugifyHeading,
 } from './vaultLinks';
+import { isSafeInlineStyle } from './security';
 
 export type CompiledBlock =
   | {
@@ -112,6 +114,24 @@ function getClassList(node: HastNode): string[] {
   if (Array.isArray(cls)) return cls.map(String);
   if (typeof cls === 'string') return cls.split(/\s+/).filter(Boolean);
   return [];
+}
+
+function extractHeadingPlainText(node: HastNode): string {
+  if (node.type === 'text' && typeof node.value === 'string') {
+    return node.value;
+  }
+  if (node.type === 'element') {
+    const tag = node.tagName?.toLowerCase();
+    if (tag === 'math' || tag === 'annotation') return '';
+    const classes = getClassList(node);
+    if (classes.includes('katex') || classes.includes('katex-display')) {
+      return '';
+    }
+  }
+  if (Array.isArray(node.children)) {
+    return node.children.map(extractHeadingPlainText).join('');
+  }
+  return '';
 }
 
 function findTexAnnotation(node: HastNode): string | null {
@@ -268,10 +288,14 @@ function tryTransformCalloutOrCaption(node: HastNode): void {
   ];
 }
 
-function decorateHastNode(node: HastNode, currentPath: string): void {
+function decorateHastNode(
+  node: HastNode,
+  currentPath: string,
+  slugger: HeadingSlugger
+): void {
   if (Array.isArray(node.children)) {
     for (const child of node.children) {
-      decorateHastNode(child, currentPath);
+      decorateHastNode(child, currentPath, slugger);
     }
   }
 
@@ -281,7 +305,7 @@ function decorateHastNode(node: HastNode, currentPath: string): void {
   node.properties = node.properties || {};
 
   if (/^h[1-6]$/.test(tag)) {
-    const id = slugifyHeading(extractNodeText(node));
+    const id = slugger.next(extractHeadingPlainText(node));
     if (id) {
       node.properties.id = id;
     }
@@ -427,6 +451,101 @@ function extractStandaloneFigures(
   });
 }
 
+const ALLOWED_HAST_TAGS = new Set([
+  // Standard HTML / GFM
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'del', 's', 'u', 'sup', 'sub', 'mark', 'small',
+  'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
+  'a', 'img', 'div', 'span', 'button', 'figure', 'figcaption', 'details', 'summary', 'input', 'kbd',
+  // KaTeX MathML elements
+  'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'ms', 'mtext', 'mspace',
+  'msqrt', 'mroot', 'mfrac', 'msup', 'msub', 'msubsup', 'mover', 'munder', 'munderover',
+  'mtable', 'mtr', 'mtd', 'mpadded', 'mphantom', 'menclose', 'mstyle', 'mglyph', 'annotation',
+  // KaTeX SVG vector primitives (stretchy radicals/braces)
+  'svg', 'path', 'line', 'rect', 'g', 'use',
+]);
+
+export function sanitizeHastNode(node: HastNode): HastNode | null {
+  if (node.type === 'text') {
+    return node;
+  }
+  if (node.type !== 'element' || !node.tagName) {
+    return null;
+  }
+
+  const tag = node.tagName.toLowerCase();
+  if (!ALLOWED_HAST_TAGS.has(tag)) {
+    return null;
+  }
+
+  const cleanProps: Record<string, unknown> = {};
+  if (node.properties) {
+    for (const [key, val] of Object.entries(node.properties)) {
+      const lowerKey = key.toLowerCase();
+      // Block all event handlers & dangerous DOM properties
+      if (
+        lowerKey.startsWith('on') ||
+        lowerKey === 'srcdoc' ||
+        lowerKey === 'formaction' ||
+        lowerKey === 'action' ||
+        lowerKey === 'innerhtml' ||
+        lowerKey === 'outerhtml'
+      ) {
+        continue;
+      }
+      if (lowerKey === 'style') {
+        if (typeof val === 'string' && isSafeInlineStyle(val)) {
+          cleanProps[key] = val;
+        }
+        continue;
+      }
+      if (lowerKey === 'href' || lowerKey === 'xlinkhref' || lowerKey === 'xlink:href') {
+        if (
+          typeof val === 'string' &&
+          (val.startsWith('#') || isSafeExternalHref(val))
+        ) {
+          cleanProps[key] = val;
+        }
+        continue;
+      }
+      if (lowerKey === 'src') {
+        if (
+          typeof val === 'string' &&
+          (val.startsWith('/api/asset?') ||
+            /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(val) ||
+            /^https?:\/\//i.test(val) ||
+            val.startsWith('blob:'))
+        ) {
+          cleanProps[key] = val;
+        }
+        continue;
+      }
+      cleanProps[key] = val;
+    }
+  }
+
+  if (tag === 'input') {
+    if (cleanProps.type !== 'checkbox') return null;
+    cleanProps.disabled = true;
+  }
+
+  const sanitizedChildren: HastNode[] = [];
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const cleanChild = sanitizeHastNode(child);
+      if (cleanChild) sanitizedChildren.push(cleanChild);
+    }
+  }
+
+  return {
+    type: 'element',
+    tagName: tag,
+    properties: cleanProps,
+    children: sanitizedChildren,
+  };
+}
+
 function serializeNodes(nodes: HastNode[]): string {
   if (nodes.length === 0) return '';
   return String(
@@ -444,6 +563,7 @@ export function compileMarkdownToSections(markdown: string, currentPath: string)
   const topNodes = hast.children || [];
 
   const sections: CompiledSection[] = [];
+  const headingSlugger = new HeadingSlugger();
   let currentBlocks: CompiledBlock[] = [];
   let htmlBuffer: HastNode[] = [];
   let blockCounter = 0;
@@ -507,8 +627,11 @@ export function compileMarkdownToSections(markdown: string, currentPath: string)
       continue;
     }
 
-    decorateHastNode(node, currentPath);
-    htmlBuffer.push(node);
+    decorateHastNode(node, currentPath, headingSlugger);
+    const sanitized = sanitizeHastNode(node);
+    if (sanitized) {
+      htmlBuffer.push(sanitized);
+    }
   }
 
   flushSection();

@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Database, FileText, Hash, Search, X } from 'lucide-react';
 import type { SearchHit, VaultManifest } from '../types/vault';
 import { formatNoteTitle } from '../utils/vaultLinks';
+import { indexAllVaultNotes, searchVault } from '../utils/vaultClient';
 
 interface SearchModalProps {
   open: boolean;
   manifest: VaultManifest | null;
-  localNotes?: Map<string, string> | null;
   onClose: () => void;
   onSelectHit: (path: string, headingSlug?: string) => void;
 }
@@ -14,7 +14,6 @@ interface SearchModalProps {
 export function SearchModal({
   open,
   manifest,
-  localNotes,
   onClose,
   onSelectHit,
 }: SearchModalProps) {
@@ -37,60 +36,14 @@ export function SearchModal({
   useEffect(() => {
     if (!open) return;
 
-    // Local vault search mode when user imported a local folder
-    if (localNotes) {
-      const q = query.trim().toLowerCase();
-      setTotalNotes(localNotes.size);
-      setIndexedCount(localNotes.size);
-      if (!q) {
-        setHits([]);
-        return;
-      }
-
-      const localHits: SearchHit[] = [];
-      for (const [notePath, content] of localNotes.entries()) {
-        if (subjectFilter && !notePath.startsWith(`${subjectFilter}/`)) continue;
-        const name = notePath.split('/').pop() || notePath;
-        const subject = notePath.includes('/') ? notePath.split('/')[0] : null;
-        if (name.toLowerCase().includes(q) || notePath.toLowerCase().includes(q)) {
-          localHits.push({ path: notePath, name, subject, matchType: 'title', snippet: notePath });
-        } else {
-          const idx = content.toLowerCase().indexOf(q);
-          if (idx !== -1) {
-            const start = Math.max(0, idx - 50);
-            const end = Math.min(content.length, idx + q.length + 100);
-            localHits.push({
-              path: notePath,
-              name,
-              subject,
-              matchType: 'content',
-              snippet: content.slice(start, end).replace(/\s+/g, ' ').trim(),
-            });
-          }
-        }
-        if (localHits.length >= 50) break;
-      }
-      setHits(localHits);
-      return;
-    }
-
     const controller = new AbortController();
     const debounce = setTimeout(async () => {
       setLoading(true);
       try {
-        const params = new URLSearchParams({ q: query });
-        if (subjectFilter) params.set('subject', subjectFilter);
-        const resp = await fetch(`/api/search?${params.toString()}`, { signal: controller.signal });
-        if (resp.ok) {
-          const data = (await resp.json()) as {
-            hits: SearchHit[];
-            indexedCount: number;
-            totalNotes: number;
-          };
-          setHits(data.hits);
-          setIndexedCount(data.indexedCount);
-          setTotalNotes(data.totalNotes);
-        }
+        const data = await searchVault(query, subjectFilter, manifest, controller.signal);
+        setHits(data.hits);
+        setIndexedCount(data.indexedCount);
+        setTotalNotes(data.totalNotes);
       } catch {
         // Ignore aborted requests
       } finally {
@@ -102,26 +55,17 @@ export function SearchModal({
       controller.abort();
       clearTimeout(debounce);
     };
-  }, [open, query, subjectFilter, localNotes]);
+  }, [open, query, subjectFilter, manifest]);
 
   const handleIndexAll = async () => {
     setIndexingAll(true);
     try {
-      const resp = await fetch('/api/search/index', { method: 'POST' });
-      if (resp.ok) {
-        const data = (await resp.json()) as { indexed: number; total: number };
-        setIndexedCount(data.indexed);
-        setTotalNotes(data.total);
-        // Trigger re-search if query exists
-        if (query.trim()) {
-          const params = new URLSearchParams({ q: query });
-          if (subjectFilter) params.set('subject', subjectFilter);
-          const sResp = await fetch(`/api/search?${params.toString()}`);
-          if (sResp.ok) {
-            const sData = (await sResp.json()) as { hits: SearchHit[] };
-            setHits(sData.hits);
-          }
-        }
+      const data = await indexAllVaultNotes(manifest);
+      setIndexedCount(data.indexed);
+      setTotalNotes(data.total);
+      if (query.trim()) {
+        const sData = await searchVault(query, subjectFilter, manifest);
+        setHits(sData.hits);
       }
     } finally {
       setIndexingAll(false);
@@ -132,29 +76,29 @@ export function SearchModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/50 p-4 sm:pt-16 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 p-4 sm:pt-16 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900 overflow-hidden"
+        className="w-full max-w-2xl rounded-xl border ruan-border ruan-surface shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input Row */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-          <Search className="h-4 w-4 text-slate-400 shrink-0" />
+        <div className="flex items-center gap-3 px-4 py-3 border-b ruan-border">
+          <Search className="h-4 w-4 ruan-text-subtle shrink-0" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search chapters, formulas, topics, or concepts..."
-            className="flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+            className="flex-1 bg-transparent text-sm ruan-text-heading placeholder:opacity-55 focus:outline-none"
           />
           <select
             value={subjectFilter}
             onChange={(e) => setSubjectFilter(e.target.value)}
             aria-label="Filter by subject"
-            className="hidden sm:block max-w-[170px] rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 focus:outline-none"
+            className="hidden sm:block max-w-[170px] rounded-md border ruan-border ruan-surface-muted px-2 py-1 text-xs ruan-text focus:outline-none"
           >
             <option value="">All Subjects</option>
             {manifest?.subjects.map((sub) => (
@@ -167,46 +111,46 @@ export function SearchModal({
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="rounded-md p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            className="rounded-md p-1 ruan-text-muted ruan-hover cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Index status strip */}
-        <div className="flex items-center justify-between gap-4 px-4 py-2 bg-slate-50 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex items-center justify-between gap-4 px-4 py-2 ruan-surface-muted border-b ruan-border text-xs ruan-text-muted">
           <span className="tabular-nums">
             Full-text index: {indexedCount}/{totalNotes} notes cached
           </span>
-          {!localNotes && indexedCount < totalNotes && (
+          {indexedCount < totalNotes && (
             <button
               type="button"
               disabled={indexingAll}
               onClick={handleIndexAll}
-              className="inline-flex items-center gap-1.5 font-medium text-sky-700 hover:text-sky-800 disabled:opacity-50 dark:text-sky-400 dark:hover:text-sky-300 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 font-medium ruan-accent-text hover:opacity-80 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Database className="h-3.5 w-3.5" />
-              <span>{indexingAll ? 'Indexing vault...' : 'Index All Notes for Full-Text Search'}</span>
+              <span>{indexingAll ? 'Indexing library...' : 'Index All Notes for Full-Text Search'}</span>
             </button>
           )}
         </div>
 
         {/* Results */}
-        <div className="max-h-[60vh] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+        <div className="max-h-[60vh] overflow-y-auto divide-y ruan-divider">
           {!query.trim() ? (
-            <div className="px-6 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-              Type a keyword like <span className="font-mono text-slate-700 dark:text-slate-200">Shockley</span>,{' '}
-              <span className="font-mono text-slate-700 dark:text-slate-200">MOSFET</span>, or{' '}
-              <span className="font-mono text-slate-700 dark:text-slate-200">Nyquist</span> to search across the vault.
+            <div className="px-6 py-10 text-center text-sm ruan-text-muted">
+              Type a keyword like <span className="font-mono ruan-text-heading">Shockley</span>,{' '}
+              <span className="font-mono ruan-text-heading">MOSFET</span>, or{' '}
+              <span className="font-mono ruan-text-heading">Nyquist</span> to search across the library.
             </div>
           ) : loading ? (
-            <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Searching vault...
+            <div className="px-6 py-8 text-center text-xs ruan-text-muted">
+              Searching library...
             </div>
           ) : hits.length === 0 ? (
-            <div className="px-6 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+            <div className="px-6 py-10 text-center text-sm ruan-text-muted">
               No matches found for &ldquo;{query}&rdquo;.
-              {!localNotes && indexedCount < totalNotes && (
+              {indexedCount < totalNotes && (
                 <div className="mt-2 text-xs">
                   Tip: Click &ldquo;Index All Notes&rdquo; above to search inside unread note bodies.
                 </div>
@@ -221,30 +165,28 @@ export function SearchModal({
                   onSelectHit(hit.path, hit.headingSlug);
                   onClose();
                 }}
-                className="w-full flex items-start gap-3 px-4 py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                className="w-full flex items-start gap-3 px-4 py-3 text-left ruan-hover transition-colors cursor-pointer"
               >
                 {hit.matchType === 'heading' ? (
-                  <Hash className="h-4 w-4 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <Hash className="h-4 w-4 mt-0.5 shrink-0 ruan-accent-text" />
                 ) : (
-                  <FileText className="h-4 w-4 mt-0.5 shrink-0 text-slate-400" />
+                  <FileText className="h-4 w-4 mt-0.5 shrink-0 ruan-text-subtle" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+                  <div className="flex items-center gap-2 text-sm font-medium ruan-text-heading">
                     <span className="truncate">{formatNoteTitle(hit.name)}</span>
                     {hit.subject && (
                       <>
-                        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
+                        <span className="ruan-text-subtle" aria-hidden="true">
                           ·
                         </span>
-                        <span className="text-xs font-normal text-slate-500 dark:text-slate-400 truncate">
+                        <span className="text-xs font-normal ruan-text-muted truncate">
                           {hit.subject}
                         </span>
                       </>
                     )}
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
-                    {hit.snippet}
-                  </p>
+                  <p className="mt-0.5 text-xs ruan-text-muted line-clamp-2">{hit.snippet}</p>
                 </div>
               </button>
             ))

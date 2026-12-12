@@ -10,13 +10,32 @@ import type {
   FileEntry,
   NoteDocument,
   NoteFrontmatter,
-  NoteHeading,
   SearchHit,
-  SubjectEntry,
   SyncReport,
   VaultManifest,
 } from './src/types/vault.js';
 import { FALLBACK_MANIFEST, FALLBACK_NOTES } from './src/data/fallbackVault.js';
+import {
+  buildManifestFromTree,
+  extractNoteHeadings,
+  listAllAssetEntries,
+  slugifyHeading,
+  type GitTreeItem,
+} from './src/utils/vaultLinks.js';
+import {
+  isAllowedOutboundGitHubUrl,
+  sanitizeSvgMarkup,
+  validateAssetMagicBytes,
+  validateSafeVaultPath,
+} from './src/utils/security.js';
+
+export {
+  isAllowedOutboundGitHubUrl,
+  sanitizeSvgMarkup,
+  slugifyHeading,
+  validateAssetMagicBytes,
+  validateSafeVaultPath,
+};
 
 const PORT = Number(process.env.PORT || 3000);
 const GITHUB_OWNER = process.env.VAULT_GITHUB_OWNER || 'priyankparan';
@@ -26,22 +45,14 @@ const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
 
 const CACHE_DIR = path.resolve(process.cwd(), '.cache');
 const CACHE_FILE = path.join(CACHE_DIR, 'ruan-vault-cache.json');
+const CACHE_SCHEMA_VERSION = 2;
 const GITHUB_MANIFEST_TTL_MS = 5 * 60 * 1000;
 const FALLBACK_RETRY_TTL_MS = 15 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
+const MAX_NOTE_BYTES = 5 * 1024 * 1024;
 const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 const MAX_PATH_LENGTH = 512;
 const MAX_SEARCH_QUERY_LENGTH = 300;
-
-const IGNORE_DIRS = new Set(['.git', '.obsidian', '.trash']);
-
-interface GitTreeItem {
-  path: string;
-  mode: string;
-  type: 'blob' | 'tree';
-  sha: string;
-  size?: number;
-}
 
 interface CachedNote {
   sha: string;
@@ -97,8 +108,10 @@ class LruCache<K, V> {
 let cachedManifest: VaultManifest | null = null;
 let cachedManifestAt = 0;
 let lastFallbackAt = 0;
+let manifestInFlight: Promise<VaultManifest> | null = null;
 const noteCache = new LruCache<string, CachedNote>(300);
-const assetCache = new LruCache<string, { contentType: string; data: Buffer }>(150);
+const noteInFlight = new Map<string, Promise<NoteDocument | null>>();
+const assetCache = new LruCache<string, { sha: string; contentType: string; data: Buffer }>(150);
 let indexingInFlight: Promise<{ indexed: number; total: number }> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -107,10 +120,17 @@ async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = FETCH_TIMEOUT_MS
 ): Promise<Response> {
+  if (!isAllowedOutboundGitHubUrl(url)) {
+    throw new Error('Blocked outbound request to non-allowlisted host');
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, {
+      ...init,
+      redirect: 'error',
+      signal: controller.signal,
+    });
   } finally {
     clearTimeout(timer);
   }
@@ -120,9 +140,13 @@ async function loadDiskCache(): Promise<void> {
   try {
     const raw = await fs.readFile(CACHE_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as {
+      schemaVersion?: number;
       manifest?: VaultManifest;
       notes?: Array<[string, CachedNote]>;
     };
+    if (parsed.schemaVersion !== CACHE_SCHEMA_VERSION) {
+      return;
+    }
     if (parsed.manifest && parsed.manifest.source === 'github') {
       cachedManifest = parsed.manifest;
       cachedManifestAt = Date.now();
@@ -155,6 +179,7 @@ function scheduleDiskPersist(): void {
       if (!cachedManifest || cachedManifest.source !== 'github') return;
       await fs.mkdir(CACHE_DIR, { recursive: true });
       const payload = {
+        schemaVersion: CACHE_SCHEMA_VERSION,
         manifest: cachedManifest,
         notes: Array.from(noteCache.entries()),
       };
@@ -176,18 +201,6 @@ function githubHeaders(): Record<string, string> {
   return headers;
 }
 
-export function slugifyHeading(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[`*_~]/g, '')
-    .replace(/\$+[^$]*\$+/g, '')
-    .replace(/[^\w\s-]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
-}
-
 function parseNoteContent(notePath: string, rawContent: string, sha: string): NoteDocument {
   let frontmatter: NoteFrontmatter = {};
   let body = rawContent;
@@ -205,28 +218,7 @@ function parseNoteContent(notePath: string, rawContent: string, sha: string): No
     body = rawContent.slice(fmMatch[0].length);
   }
 
-  const headings: NoteHeading[] = [];
-  const lines = body.split(/\r?\n/);
-  let inCodeFence = false;
-  for (const line of lines) {
-    if (/^```/.test(line.trim())) {
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) continue;
-    const m = line.match(/^(#{1,6})\s+(.+?)\s*$/);
-    if (m) {
-      const text = m[2]
-        .replace(/\[\[([^|\]]+)\|([^\]]+)\]\]/g, '$2')
-        .replace(/\[\[([^\]]+)\]\]/g, '$1');
-      headings.push({
-        level: m[1].length,
-        text,
-        slug: slugifyHeading(text),
-      });
-    }
-  }
-
+  const headings = extractNoteHeadings(body);
   const parts = notePath.split('/');
   const subject = parts.length > 1 ? parts[0] : null;
   const name = parts[parts.length - 1] || notePath;
@@ -246,98 +238,6 @@ function parseNoteContent(notePath: string, rawContent: string, sha: string): No
   };
 }
 
-function buildManifestFromTree(items: GitTreeItem[]): VaultManifest {
-  const blobs = items.filter((item) => item.type === 'blob');
-  const rootDocs: FileEntry[] = [];
-  const subjectMap = new Map<
-    string,
-    {
-      index: FileEntry | null;
-      cheatsheet: FileEntry | null;
-      chapters: FileEntry[];
-      other_notes: FileEntry[];
-      assets: FileEntry[];
-    }
-  >();
-
-  for (const blob of blobs) {
-    const parts = blob.path.split('/');
-    if (parts.some((p) => IGNORE_DIRS.has(p))) continue;
-
-    const fileName = parts[parts.length - 1];
-    if (fileName.startsWith('.')) continue;
-
-    const entry: FileEntry = {
-      path: blob.path,
-      name: fileName,
-      size_bytes: blob.size ?? 0,
-      sha256: blob.sha,
-    };
-
-    if (parts.length === 1) {
-      if (fileName.endsWith('.md')) {
-        rootDocs.push(entry);
-      }
-      continue;
-    }
-
-    const subjectName = parts[0];
-    if (!subjectMap.has(subjectName)) {
-      subjectMap.set(subjectName, {
-        index: null,
-        cheatsheet: null,
-        chapters: [],
-        other_notes: [],
-        assets: [],
-      });
-    }
-    const bucket = subjectMap.get(subjectName)!;
-
-    if (parts.length === 2 && fileName.endsWith('.md')) {
-      if (fileName === 'INDEX.md') {
-        bucket.index = entry;
-      } else if (fileName === 'CHEATSHEET.md') {
-        bucket.cheatsheet = entry;
-      } else if (/^\d/.test(fileName)) {
-        bucket.chapters.push(entry);
-      } else {
-        bucket.other_notes.push(entry);
-      }
-    } else if (parts[1] === 'assets' && parts.length === 3) {
-      bucket.assets.push(entry);
-    }
-  }
-
-  rootDocs.sort((a, b) => a.name.localeCompare(b.name));
-
-  const subjects: SubjectEntry[] = Array.from(subjectMap.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, bucket]) => {
-      bucket.chapters.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-      bucket.other_notes.sort((a, b) => a.name.localeCompare(b.name));
-      bucket.assets.sort((a, b) => a.name.localeCompare(b.name));
-      return {
-        name,
-        index: bucket.index,
-        cheatsheet: bucket.cheatsheet,
-        chapters: bucket.chapters,
-        other_notes: bucket.other_notes,
-        assets: bucket.assets,
-      };
-    });
-
-  return {
-    vault_name: GITHUB_REPO,
-    subject_count: subjects.length,
-    total_chapters: subjects.reduce((sum, s) => sum + s.chapters.length, 0),
-    total_assets: subjects.reduce((sum, s) => sum + s.assets.length, 0),
-    root_docs: rootDocs,
-    subjects,
-    source: 'github',
-    last_synced_at: new Date().toISOString(),
-  };
-}
-
 async function fetchGitHubManifest(): Promise<VaultManifest> {
   const treeUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/trees/${GITHUB_BRANCH}?recursive=1`;
   const response = await fetchWithTimeout(treeUrl, { headers: githubHeaders() });
@@ -348,7 +248,7 @@ async function fetchGitHubManifest(): Promise<VaultManifest> {
   if (!Array.isArray(payload.tree)) {
     throw new Error('Invalid GitHub tree payload');
   }
-  return buildManifestFromTree(payload.tree);
+  return buildManifestFromTree(payload.tree, GITHUB_REPO);
 }
 
 async function getManifest(forceRefresh = false): Promise<VaultManifest> {
@@ -362,24 +262,38 @@ async function getManifest(forceRefresh = false): Promise<VaultManifest> {
     }
   }
 
-  try {
-    const manifest = await fetchGitHubManifest();
-    cachedManifest = manifest;
-    cachedManifestAt = now;
-    scheduleDiskPersist();
-    return manifest;
-  } catch (err) {
-    if (cachedManifest && cachedManifest.source === 'github') {
+  if (manifestInFlight && !forceRefresh) {
+    return manifestInFlight;
+  }
+
+  const run = (async () => {
+    const fetchTime = Date.now();
+    try {
+      const manifest = await fetchGitHubManifest();
+      cachedManifest = manifest;
+      cachedManifestAt = fetchTime;
+      scheduleDiskPersist();
+      return manifest;
+    } catch (err) {
+      if (cachedManifest && cachedManifest.source === 'github') {
+        return cachedManifest;
+      }
+      console.warn('GitHub manifest unavailable, using bundled fallback vault:', err);
+      lastFallbackAt = fetchTime;
+      cachedManifest = {
+        ...FALLBACK_MANIFEST,
+        last_synced_at: new Date().toISOString(),
+      };
       return cachedManifest;
     }
-    console.warn('GitHub manifest unavailable, using bundled fallback vault:', err);
-    lastFallbackAt = now;
-    cachedManifest = {
-      ...FALLBACK_MANIFEST,
-      last_synced_at: new Date().toISOString(),
-    };
-    return cachedManifest;
-  }
+  })().finally(() => {
+    if (manifestInFlight === run) {
+      manifestInFlight = null;
+    }
+  });
+
+  manifestInFlight = run;
+  return run;
 }
 
 function listAllMarkdownEntries(manifest: VaultManifest): FileEntry[] {
@@ -390,15 +304,6 @@ function listAllMarkdownEntries(manifest: VaultManifest): FileEntry[] {
     entries.push(...subject.chapters, ...subject.other_notes);
   }
   return entries;
-}
-
-export function validateSafeVaultPath(rawPath: string): string | null {
-  if (rawPath.length > MAX_PATH_LENGTH) return null;
-  const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
-  if (!normalized || normalized.includes('..') || normalized.includes('\0')) {
-    return null;
-  }
-  return normalized;
 }
 
 async function loadNote(notePath: string): Promise<NoteDocument | null> {
@@ -417,44 +322,62 @@ async function loadNote(notePath: string): Promise<NoteDocument | null> {
     return cached.doc;
   }
 
-  if (manifest.source === 'bundled' && FALLBACK_NOTES[safePath]) {
-    const doc = parseNoteContent(safePath, FALLBACK_NOTES[safePath], expectedSha);
-    noteCache.set(safePath, { sha: expectedSha, doc });
-    return doc;
+  const pending = noteInFlight.get(safePath);
+  if (pending) {
+    return pending;
   }
 
-  const encodedPath = safePath
-    .split('/')
-    .map((segment) => encodeURIComponent(segment))
-    .join('/');
-  const rawUrl = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${encodedPath}`;
-
-  try {
-    const resp = await fetchWithTimeout(rawUrl, {
-      headers: { 'User-Agent': 'ruan-annotations-reader' },
-    });
-    if (resp.ok) {
-      const content = await resp.text();
-      const doc = parseNoteContent(safePath, content, expectedSha);
+  const task = (async (): Promise<NoteDocument | null> => {
+    if (manifest.source === 'bundled' && FALLBACK_NOTES[safePath]) {
+      const doc = parseNoteContent(safePath, FALLBACK_NOTES[safePath], expectedSha);
       noteCache.set(safePath, { sha: expectedSha, doc });
-      scheduleDiskPersist();
       return doc;
     }
-  } catch {
-    // Fall through to cached stale version or bundled fallback
-  }
 
-  if (cached) {
-    return cached.doc;
-  }
+    const encodedPath = safePath
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+    const rawUrl = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${encodedPath}`;
 
-  if (FALLBACK_NOTES[safePath]) {
-    const doc = parseNoteContent(safePath, FALLBACK_NOTES[safePath], expectedSha);
-    noteCache.set(safePath, { sha: expectedSha, doc });
-    return doc;
-  }
+    try {
+      const resp = await fetchWithTimeout(rawUrl, {
+        headers: { 'User-Agent': 'ruan-annotations-reader' },
+      });
+      if (resp.ok) {
+        const declaredLen = Number(resp.headers.get('content-length') || 0);
+        if (declaredLen > MAX_NOTE_BYTES) {
+          return null;
+        }
+        const content = await resp.text();
+        if (Buffer.byteLength(content, 'utf8') > MAX_NOTE_BYTES) {
+          return null;
+        }
+        const doc = parseNoteContent(safePath, content, expectedSha);
+        noteCache.set(safePath, { sha: expectedSha, doc });
+        scheduleDiskPersist();
+        return doc;
+      }
+    } catch {
+      // Fall through to cached stale version or bundled fallback
+    }
 
-  return null;
+    if (cached) {
+      return cached.doc;
+    }
+
+    if (FALLBACK_NOTES[safePath]) {
+      // Serve bundled snapshot transiently without poisoning noteCache under GitHub's SHA
+      return parseNoteContent(safePath, FALLBACK_NOTES[safePath], expectedSha);
+    }
+
+    return null;
+  })().finally(() => {
+    noteInFlight.delete(safePath);
+  });
+
+  noteInFlight.set(safePath, task);
+  return task;
 }
 
 async function indexAllNotes(): Promise<{ indexed: number; total: number }> {
@@ -474,8 +397,9 @@ async function indexAllNotes(): Promise<{ indexed: number; total: number }> {
       await Promise.all(chunk.map((entry) => loadNote(entry.path).catch(() => null)));
     }
 
+    const indexed = entries.reduce((sum, entry) => sum + (noteCache.has(entry.path) ? 1 : 0), 0);
     return {
-      indexed: noteCache.size,
+      indexed,
       total: entries.length,
     };
   })().finally(() => {
@@ -488,16 +412,63 @@ async function indexAllNotes(): Promise<{ indexed: number; total: number }> {
 export async function createApp() {
   await loadDiskCache();
 
+  const isProd = process.env.NODE_ENV === 'production';
+  const isTest = process.env.RUAN_NO_VITE === '1';
+
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(compression());
+
+  // Highest-security HTTP headers (iframe-preview compatible via xFrameOptions: false)
   app.use(
     helmet({
-      contentSecurityPolicy: false,
+      contentSecurityPolicy: {
+        useDefaults: false,
+        directives: {
+          'default-src': ["'self'"],
+          // Zero 'unsafe-inline' scripts in production and tests (theme init runs from /theme-init.js)
+          'script-src': isProd || isTest ? ["'self'"] : ["'self'", "'unsafe-inline'"],
+          'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          'font-src': ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          'img-src': ["'self'", 'data:', 'blob:'],
+          'connect-src': ["'self'"],
+          'worker-src': ["'self'", 'blob:'],
+          'object-src': ["'none'"],
+          'base-uri': ["'self'"],
+          'form-action': ["'self'"],
+          'frame-src': ["'none'"],
+        },
+      },
+      xFrameOptions: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      crossOriginResourcePolicy: { policy: 'same-origin' },
+      referrerPolicy: { policy: 'no-referrer' },
+      dnsPrefetchControl: { allow: false },
+      hsts: isProd
+        ? { maxAge: 31_536_000, includeSubDomains: true, preload: true }
+        : false,
     })
   );
-  app.use(express.json({ limit: '1mb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader(
+      'Permissions-Policy',
+      'accelerometer=(), autoplay=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), browsing-topics=()'
+    );
+    next();
+  });
+
+  app.use(express.json({ limit: '64kb' }));
+
+  const apiReadLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 240,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests, please slow down briefly.' },
+  });
 
   const syncLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
@@ -515,7 +486,34 @@ export async function createApp() {
     message: { error: 'Too many indexing requests, please wait a few minutes.' },
   });
 
+  // Same-origin & custom-header CSRF protection for state-changing POST endpoints
+  const requireSameOriginPost: express.RequestHandler = (req, res, next) => {
+    const origin = req.get('origin');
+    const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
+    if (origin) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (!host || originHost !== host) {
+          return res.status(403).json({ error: 'Cross-origin POST requests are not allowed' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Invalid Origin header' });
+      }
+    }
+    const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return res.status(403).json({ error: 'Cross-site requests are not allowed' });
+    }
+    if (req.get('x-ruan-request') !== '1') {
+      return res.status(403).json({ error: 'Missing required request verification header' });
+    }
+    return next();
+  };
+
+  app.use('/api', apiReadLimiter);
+
   app.get('/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
       uptimeSeconds: Math.round(process.uptime()),
@@ -552,9 +550,17 @@ export async function createApp() {
       return res.status(400).json({ error: 'Invalid asset path' });
     }
 
+    // Strict manifest-pinned allowlist: prevent probing arbitrary upstream paths
+    const manifest = await getManifest();
+    const manifestAsset = listAllAssetEntries(manifest).find((item) => item.path === safePath);
+    if (!manifestAsset) {
+      return res.status(404).json({ error: 'Asset not listed in vault manifest' });
+    }
+
     const sendAsset = (contentType: string, data: Buffer) => {
       res.setHeader('Content-Type', contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       if (contentType === 'image/svg+xml') {
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
@@ -563,7 +569,7 @@ export async function createApp() {
     };
 
     const cached = assetCache.get(safePath);
-    if (cached) {
+    if (cached && cached.sha === manifestAsset.sha256) {
       return sendAsset(cached.contentType, cached.data);
     }
 
@@ -578,7 +584,7 @@ export async function createApp() {
         headers: { 'User-Agent': 'ruan-annotations-reader' },
       });
       if (!resp.ok) {
-        return res.status(404).json({ error: 'Asset not present in vault', path: safePath });
+        return res.status(404).json({ error: 'Asset not present in vault' });
       }
       const declaredLen = Number(resp.headers.get('content-length') || 0);
       if (declaredLen > MAX_ASSET_BYTES) {
@@ -588,8 +594,13 @@ export async function createApp() {
       if (arrayBuf.byteLength > MAX_ASSET_BYTES) {
         return res.status(413).json({ error: 'Asset exceeds maximum allowed size' });
       }
-      const buffer = Buffer.from(arrayBuf);
+
       const ext = path.extname(safePath).toLowerCase();
+      let buffer: Buffer = Buffer.from(arrayBuf);
+      if (!validateAssetMagicBytes(ext, buffer)) {
+        return res.status(415).json({ error: 'Asset signature does not match file type' });
+      }
+
       const contentType =
         ext === '.png'
           ? 'image/png'
@@ -600,10 +611,16 @@ export async function createApp() {
               : ext === '.webp'
                 ? 'image/webp'
                 : 'application/octet-stream';
-      assetCache.set(safePath, { contentType, data: buffer });
+
+      if (ext === '.svg') {
+        const sanitizedSvg = sanitizeSvgMarkup(buffer.toString('utf8'));
+        buffer = Buffer.from(sanitizedSvg, 'utf8');
+      }
+
+      assetCache.set(safePath, { sha: manifestAsset.sha256, contentType, data: buffer });
       return sendAsset(contentType, buffer);
     } catch {
-      return res.status(404).json({ error: 'Failed to load asset', path: safePath });
+      return res.status(404).json({ error: 'Failed to load asset' });
     }
   });
 
@@ -688,7 +705,8 @@ export async function createApp() {
     });
   });
 
-  app.post('/api/search/index', indexLimiter, async (_req, res) => {
+  app.post('/api/search/index', indexLimiter, requireSameOriginPost, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const result = await indexAllNotes();
     res.json({
       ...result,
@@ -696,7 +714,8 @@ export async function createApp() {
     });
   });
 
-  app.post('/api/sync', syncLimiter, async (_req, res) => {
+  app.post('/api/sync', syncLimiter, requireSameOriginPost, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const prevManifest = cachedManifest;
     const prevShas = new Map<string, string>();
     if (prevManifest) {
@@ -748,9 +767,6 @@ export async function createApp() {
 
     res.json(report);
   });
-
-  const isProd = process.env.NODE_ENV === 'production';
-  const isTest = process.env.RUAN_NO_VITE === '1';
 
   if (!isProd && !isTest) {
     app.get('/@vite/client', (_req, res) => {

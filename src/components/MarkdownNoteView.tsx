@@ -7,6 +7,7 @@ import {
   getCompiledFromCache,
   makeNoteCacheKey,
 } from '../utils/markdownClient';
+import { resolveSafeAssetUrl } from '../utils/vaultClient';
 import { resolveWikiLinkTarget } from '../utils/vaultLinks';
 
 const MermaidDiagram = lazy(() => import('./MermaidDiagram'));
@@ -17,7 +18,6 @@ interface MarkdownNoteViewProps {
   sha256: string;
   manifest: VaultManifest | null;
   isDark: boolean;
-  localAssetUrls?: Record<string, string>;
   onNavigateNote: (path: string, headingSlug?: string) => void;
   onRendered?: () => void;
 }
@@ -25,43 +25,75 @@ interface MarkdownNoteViewProps {
 const VaultFigure = memo(function VaultFigure({
   src,
   alt,
-  localAssetUrls,
+  manifest,
 }: {
   src: string;
   alt: string;
-  localAssetUrls?: Record<string, string>;
+  manifest: VaultManifest | null;
 }) {
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(() => {
+    if (!src) return '';
+    if (src.startsWith('http') || src.startsWith('data:') || src.startsWith('blob:')) {
+      return src;
+    }
+    return null;
+  });
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     setFailed(false);
-  }, [src]);
 
-  const imageUrl = !src
-    ? ''
-    : (localAssetUrls?.[src] ??
-      (src.startsWith('http') || src.startsWith('data:') || src.startsWith('blob:')
-        ? src
-        : `/api/asset?path=${encodeURIComponent(src)}`));
+    if (!src) {
+      setResolvedUrl('');
+      return;
+    }
+    if (src.startsWith('http') || src.startsWith('data:') || src.startsWith('blob:')) {
+      setResolvedUrl(src);
+      return;
+    }
 
-  if (failed || !imageUrl) {
+    setResolvedUrl(null);
+    void resolveSafeAssetUrl(src, manifest)
+      .then((url) => {
+        if (cancelled) return;
+        if (!url) {
+          setFailed(true);
+        } else {
+          setResolvedUrl(url);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [src, manifest]);
+
+  if (failed || resolvedUrl === '') {
     return (
-      <span className="my-5 flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-6 py-8 text-center dark:border-slate-700 dark:bg-slate-900/40">
-        <ImageOff className="h-5 w-5 text-slate-400 dark:text-slate-500" />
-        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">
-          {alt || 'Figure Asset'}
-        </span>
-        <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+      <span className="my-5 flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed ruan-border ruan-surface-muted px-6 py-8 text-center">
+        <ImageOff className="h-5 w-5 ruan-text-subtle" />
+        <span className="text-sm font-medium ruan-text-heading">{alt || 'Figure Asset'}</span>
+        <span className="text-xs font-mono ruan-text-muted">
           {src} (not yet added to vault)
         </span>
       </span>
     );
   }
 
+  if (!resolvedUrl) {
+    return (
+      <span className="my-6 block h-48 w-full rounded-lg border ruan-border ruan-surface-muted animate-pulse" />
+    );
+  }
+
   return (
-    <span className="my-6 block overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-white/95">
+    <span className="my-6 block overflow-hidden rounded-lg border ruan-border bg-white">
       <img
-        src={imageUrl}
+        src={resolvedUrl}
         alt={alt || 'Vault Figure'}
         referrerPolicy="no-referrer"
         loading="lazy"
@@ -78,12 +110,12 @@ const HtmlBlock = memo(function HtmlBlock({ html }: { html: string }) {
 
 const CompiledSectionView = memo(function CompiledSectionView({
   section,
+  manifest,
   isDark,
-  localAssetUrls,
 }: {
   section: CompiledSection;
+  manifest: VaultManifest | null;
   isDark: boolean;
-  localAssetUrls?: Record<string, string>;
 }) {
   return (
     <section className="ruan-section">
@@ -96,7 +128,7 @@ const CompiledSectionView = memo(function CompiledSectionView({
             <Suspense
               key={block.id}
               fallback={
-                <div className="my-6 rounded-lg border border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                <div className="my-6 rounded-lg border ruan-border ruan-surface-muted p-6 text-center text-xs ruan-text-muted">
                   Loading diagram renderer...
                 </div>
               }
@@ -110,7 +142,7 @@ const CompiledSectionView = memo(function CompiledSectionView({
             key={block.id}
             src={block.src}
             alt={block.alt}
-            localAssetUrls={localAssetUrls}
+            manifest={manifest}
           />
         );
       })}
@@ -124,7 +156,6 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
   sha256,
   manifest,
   isDark,
-  localAssetUrls,
   onNavigateNote,
   onRendered,
 }: MarkdownNoteViewProps) {
@@ -143,6 +174,7 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
     }
 
     let cancelled = false;
+    setSections(null);
     setCompileError(null);
 
     compileMarkdownAsync(body, currentPath, sha256)
@@ -178,14 +210,19 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
         if (text && navigator.clipboard?.writeText) {
           const originalLabel = copyBtn.dataset.originalLabel || copyBtn.textContent || 'Copy';
           copyBtn.dataset.originalLabel = originalLabel;
-          void navigator.clipboard.writeText(text).then(() => {
-            copyBtn.textContent = 'Copied';
-            copyBtn.setAttribute('data-copied', 'true');
-            setTimeout(() => {
-              copyBtn.textContent = originalLabel;
-              copyBtn.removeAttribute('data-copied');
-            }, 1500);
-          });
+          void navigator.clipboard
+            .writeText(text)
+            .then(() => {
+              copyBtn.textContent = 'Copied';
+              copyBtn.setAttribute('data-copied', 'true');
+              setTimeout(() => {
+                copyBtn.textContent = originalLabel;
+                copyBtn.removeAttribute('data-copied');
+              }, 1500);
+            })
+            .catch(() => {
+              // Ignore clipboard permission errors in restricted contexts
+            });
         }
         return;
       }
@@ -214,7 +251,7 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
 
   if (compileError) {
     return (
-      <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+      <div className="rounded-lg border ruan-border ruan-surface-muted p-4 text-sm ruan-text-muted">
         {compileError}
       </div>
     );
@@ -223,10 +260,10 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
   if (!sections) {
     return (
       <div className="space-y-4 py-2">
-        <div className="h-8 w-2/3 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
-        <div className="h-4 w-full rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
-        <div className="h-4 w-5/6 rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
-        <div className="h-32 w-full rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
+        <div className="h-8 w-2/3 rounded ruan-track animate-pulse" />
+        <div className="h-4 w-full rounded ruan-surface-muted animate-pulse" />
+        <div className="h-4 w-5/6 rounded ruan-surface-muted animate-pulse" />
+        <div className="h-32 w-full rounded ruan-surface-muted animate-pulse" />
       </div>
     );
   }
@@ -237,8 +274,8 @@ export const MarkdownNoteView = memo(function MarkdownNoteView({
         <CompiledSectionView
           key={section.id}
           section={section}
+          manifest={manifest}
           isDark={isDark}
-          localAssetUrls={localAssetUrls}
         />
       ))}
     </div>
