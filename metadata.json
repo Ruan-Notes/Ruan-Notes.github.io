@@ -1,0 +1,5 @@
+{
+  "name": "Ruan Annotations Reader",
+  "description": "Offline-first engineering study reader for Obsidian vaults with WikiLinks, KaTeX math, Mermaid diagrams, cheatsheets, and GitHub SHA sync.",
+  "requestFramePermissions": []
+}

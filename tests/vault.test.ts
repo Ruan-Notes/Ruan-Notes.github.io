@@ -1,0 +1,218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  formatNoteTitle,
+  preprocessObsidianMarkdown,
+  resolveAssetRelativePath,
+  resolveWikiLinkTarget,
+  slugifyHeading,
+} from '../src/utils/vaultLinks.js';
+import { compileMarkdownToSections } from '../src/utils/markdownCompiler.js';
+import { FALLBACK_MANIFEST } from '../src/data/fallbackVault.js';
+
+test('slugifyHeading strips formatting and inline LaTeX cleanly', () => {
+  assert.equal(
+    slugifyHeading('1.1 PN Junction Diode $I\\text{-}V$ Characteristic'),
+    '11-pn-junction-diode-characteristic'
+  );
+  assert.equal(slugifyHeading('2.6 Tunnel Diode (Negative Resistance)'), '26-tunnel-diode-negative-resistance');
+});
+
+test('formatNoteTitle formats special filenames and numbered chapters', () => {
+  assert.equal(formatNoteTitle('INDEX.md'), 'Syllabus Index');
+  assert.equal(formatNoteTitle('CHEATSHEET.md'), 'Cheat Sheet');
+  assert.equal(formatNoteTitle('01-Diode-Fundamentals.md'), '01. Diode Fundamentals');
+});
+
+test('resolveAssetRelativePath resolves relative ./assets paths', () => {
+  assert.equal(
+    resolveAssetRelativePath('./assets/Figure-1.1.png', 'Analog Electronics/01-Diode.md'),
+    'Analog Electronics/assets/Figure-1.1.png'
+  );
+  assert.equal(
+    resolveAssetRelativePath('https://example.com/img.png', 'Analog Electronics/01-Diode.md'),
+    'https://example.com/img.png'
+  );
+});
+
+test('resolveWikiLinkTarget resolves same-subject, cross-subject, and heading links', () => {
+  const sameSub = resolveWikiLinkTarget(
+    '02-Special-Purpose-Diodes#2.1 Zener Diode',
+    'Analog Electronics/01-Diode-Fundamentals-for-Circuit-Analysis.md',
+    FALLBACK_MANIFEST
+  );
+  assert.deepEqual(sameSub, {
+    path: 'Analog Electronics/02-Special-Purpose-Diodes.md',
+    headingSlug: '21-zener-diode',
+  });
+
+  const localHeading = resolveWikiLinkTarget(
+    '#1.2 Diode Equation',
+    'Analog Electronics/01-Diode-Fundamentals-for-Circuit-Analysis.md',
+    FALLBACK_MANIFEST
+  );
+  assert.deepEqual(localHeading, {
+    path: 'Analog Electronics/01-Diode-Fundamentals-for-Circuit-Analysis.md',
+    headingSlug: '12-diode-equation',
+  });
+});
+
+test('preprocessObsidianMarkdown skips inline code and fenced blocks', () => {
+  const input = [
+    'See [[02-Special-Purpose-Diodes|Next]] and `[[literal]]`.',
+    '```md',
+    '[[ignored-in-fence]]',
+    '```',
+    'Embed: ![[Figure-1.1.png]]',
+  ].join('\n');
+
+  const out = preprocessObsidianMarkdown(input);
+  assert.match(out, /\[Next\]\(wikilink:\/\/02-Special-Purpose-Diodes\)/);
+  assert.match(out, /`\[\[literal\]\]`/);
+  assert.match(out, /\[\[ignored-in-fence\]\]/);
+  assert.match(out, /!\[Figure-1\.1\.png\]\(\.\/assets\/Figure-1\.1\.png\)/);
+});
+
+test('Express 5 server boots in production mode and enforces route safety', async () => {
+  process.env.RUAN_NO_LISTEN = '1';
+  process.env.RUAN_DISABLE_DISK_CACHE = '1';
+  process.env.NODE_ENV = 'production';
+
+  const { createApp, validateSafeVaultPath } = await import('../server.js');
+  assert.equal(validateSafeVaultPath('../etc/passwd'), null);
+  assert.equal(validateSafeVaultPath('/Analog Electronics/INDEX.md'), 'Analog Electronics/INDEX.md');
+
+  const app = await createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    const healthResp = await fetch(`${base}/health`);
+    assert.equal(healthResp.status, 200);
+    const health = (await healthResp.json()) as { status: string };
+    assert.equal(health.status, 'ok');
+
+    const traversalResp = await fetch(`${base}/api/note?path=${encodeURIComponent('../../package.json')}`);
+    assert.equal(traversalResp.status, 404);
+
+    const badAssetResp = await fetch(`${base}/api/asset?path=${encodeURIComponent('server.ts')}`);
+    assert.equal(badAssetResp.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('compileMarkdownToSections chunks H2 sections, extracts Mermaid and figures, renders KaTeX, and strips raw HTML', () => {
+  const md = [
+    '# 1. Diode Fundamentals',
+    '',
+    'See [[02-Special-Purpose-Diodes|Next]] and $V_T = kT/q$.',
+    '',
+    '<script>alert("xss")</script>',
+    '',
+    '```mermaid',
+    'mindmap',
+    '  root((Diode))',
+    '```',
+    '',
+    '## 1.1 I-V Curve',
+    '',
+    '![Figure 1.1](./assets/Figure-1.1.png)',
+    '',
+    '$$',
+    'I_D = I_S (e^{V_D/V_T} - 1)',
+    '$$',
+  ].join('\n');
+
+  const sections = compileMarkdownToSections(
+    md,
+    'Analog Electronics/01-Diode-Fundamentals-for-Circuit-Analysis.md'
+  );
+  assert.equal(sections.length, 2);
+  assert.equal(sections[0].blocks[0].kind, 'html');
+  assert.match(sections[0].blocks[0].html, /data-wikilink="02-Special-Purpose-Diodes"/);
+  assert.match(sections[0].blocks[0].html, /class="katex"/);
+  assert.doesNotMatch(sections[0].blocks[0].html, /<script>/);
+  assert.equal(sections[0].blocks[1].kind, 'mermaid');
+  assert.equal(sections[1].blocks[0].kind, 'html');
+  assert.match(sections[1].blocks[0].html, /id="11-i-v-curve"/);
+  assert.equal(sections[1].blocks[1].kind, 'figure');
+  assert.equal(sections[1].blocks[1].src, 'Analog Electronics/assets/Figure-1.1.png');
+  assert.equal(sections[1].blocks[2].kind, 'html');
+  assert.match(sections[1].blocks[2].html, /katex-display/);
+});
+
+test('compileMarkdownToSections upgrades single-line display math, table math pipes, callouts, and figure captions', () => {
+  const md = [
+    '$$V_T = \\frac{kT}{q}$$',
+    '',
+    '> [!important] Key Fact',
+    '> Thermal voltage is $V_T \\approx 26\\text{ mV}$.',
+    '> $$I_D = I_S e^{V_D / (n V_T)}$$',
+    '',
+    '> *Figure 1.1: Forward and reverse characteristics.*',
+    '',
+    '| Scheme | Condition |',
+    '|---|---|',
+    '| AM | $|k_a m(t)| \\le 1$ |',
+  ].join('\n');
+
+  const sections = compileMarkdownToSections(md, 'Communications/01-AM.md');
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].blocks[0].kind, 'html');
+  const html = sections[0].blocks[0].html;
+
+  // Both single-line and blockquote $$...$$ become true display math with Copy TeX
+  assert.equal((html.match(/class="katex-display"/g) || []).length, 2);
+  assert.equal((html.match(/class="ruan-math-block"/g) || []).length, 2);
+  assert.match(html, /data-copy-text="V_T = \\frac\{kT\}\{q\}"/);
+
+  // Callout & figure caption
+  assert.match(html, /class="ruan-callout ruan-callout-important"/);
+  assert.match(html, /class="ruan-callout-title">Key Fact<\/div>/);
+  assert.match(html, /class="ruan-figure-caption"/);
+
+  // Table math with |x| stays in 2 columns without leaking raw $
+  const stripped = html.replace(/<annotation[\s\S]*?<\/annotation>/g, '');
+  assert.doesNotMatch(stripped, /\$/);
+  assert.equal((html.match(/<td>/g) || []).length, 2);
+});
+
+test('compileMarkdownToSections handles Obsidian multi-line aligned/array math, escaped dollars, and blocks unsafe URLs', () => {
+  const md = [
+    '$$\\begin{aligned}',
+    '\\nabla \\cdot \\mathbf{D} &= \\rho_v \\\\',
+    '\\nabla \\cdot \\mathbf{B} &= 0',
+    '\\end{aligned}$$',
+    '',
+    '$$\\begin{array}{c\\|cc}',
+    's^2 & 1 & 2 \\\\',
+    's^1 & 3 & 4',
+    '\\end{array}$$',
+    '',
+    'Cost range: ($\\$1\\text{M}\\text{--}\\$50\\text{M}+$)',
+    '',
+    '[bad-js](javascript:alert(1)) [bad-data](data:text/html,<script>alert(1)</script>) [broken](wikilink://%E0%A4%A)',
+    '',
+    '![bad-svg](data:image/svg+xml,%3Csvg%20onload=alert(1)%3E)',
+  ].join('\n');
+
+  const sections = compileMarkdownToSections(md, 'Electromagnetics/09-Maxwells-Equations.md');
+  const html = sections
+    .flatMap((s) => s.blocks.filter((b) => b.kind === 'html').map((b) => b.html))
+    .join('\n');
+
+  assert.equal((html.match(/class="katex-display"/g) || []).length, 2);
+  assert.doesNotMatch(html, /katex-error/);
+  assert.doesNotMatch(html, /href="javascript:/i);
+  assert.doesNotMatch(html, /href="data:text\/html/i);
+  const figs = sections.flatMap((s) => s.blocks.filter((b) => b.kind === 'figure'));
+  assert.equal(figs.length, 1);
+  assert.equal(figs[0].src, '');
+});
+

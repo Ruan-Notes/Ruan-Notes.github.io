@@ -1,0 +1,522 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --ruan-prose-size: 16px;
+    --ruan-math-scale: 1.12;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, kbd, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Section-level layout/paint virtualization for long chapters */
+.ruan-section {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 420px;
+}
+
+/* Markdown & KaTeX typography inside compiled reader sections */
+.prose-ruan {
+  font-size: var(--ruan-prose-size, 16px);
+  line-height: 1.76;
+  color: #1e293b;
+}
+
+.dark .prose-ruan {
+  color: #e2e8f0;
+  letter-spacing: 0.005em;
+}
+
+.prose-ruan h1 {
+  margin-top: 0.5rem;
+  margin-bottom: 1.25rem;
+  font-size: clamp(1.5rem, 2.5vw, 1.9rem);
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: #020617;
+  text-wrap: balance;
+}
+
+.dark .prose-ruan h1 {
+  color: #ffffff;
+}
+
+.prose-ruan h2 {
+  margin-top: 2.6rem;
+  margin-bottom: 0.9rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 1.28em;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: #0f172a;
+  text-wrap: balance;
+}
+
+.dark .prose-ruan h2 {
+  border-bottom-color: #1e293b;
+  color: #f1f5f9;
+}
+
+.prose-ruan h3 {
+  margin-top: 1.85rem;
+  margin-bottom: 0.65rem;
+  font-size: 1.12em;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.dark .prose-ruan h3 {
+  color: #f1f5f9;
+}
+
+.prose-ruan h4 {
+  margin-top: 1.35rem;
+  margin-bottom: 0.5rem;
+  font-size: 1em;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.dark .prose-ruan h4 {
+  color: #f1f5f9;
+}
+
+.prose-ruan p {
+  margin-top: 0.95rem;
+  margin-bottom: 0.95rem;
+  color: #334155;
+}
+
+.dark .prose-ruan p {
+  color: #cbd5e1;
+}
+
+.prose-ruan ul {
+  margin: 0.9rem 0 0.9rem 1.3rem;
+  list-style-type: disc;
+  color: #334155;
+}
+
+.prose-ruan ol {
+  margin: 0.9rem 0 0.9rem 1.3rem;
+  list-style-type: decimal;
+  color: #334155;
+}
+
+.dark .prose-ruan ul,
+.dark .prose-ruan ol {
+  color: #cbd5e1;
+}
+
+.prose-ruan li {
+  margin-top: 0.42rem;
+  margin-bottom: 0.42rem;
+  line-height: 1.72;
+}
+
+.prose-ruan hr {
+  margin: 2rem 0;
+  border-color: #e2e8f0;
+}
+
+.dark .prose-ruan hr {
+  border-color: #1e293b;
+}
+
+.prose-ruan blockquote {
+  margin: 1.25rem 0;
+  border-radius: 0.5rem;
+  border: 1px solid #e2e8f0;
+  background-color: #f8fafc;
+  padding: 0.85rem 1.1rem;
+  font-size: 0.94em;
+  color: #334155;
+}
+
+.dark .prose-ruan blockquote {
+  border-color: #1e293b;
+  background-color: rgba(15, 23, 42, 0.6);
+  color: #cbd5e1;
+}
+
+.prose-ruan blockquote p {
+  margin-top: 0.3rem;
+  margin-bottom: 0.3rem;
+}
+
+/* Clean caption styling for figure descriptions right beneath diagrams */
+.prose-ruan blockquote.ruan-figure-caption {
+  margin-top: -0.75rem;
+  margin-bottom: 1.5rem;
+  border: none;
+  background: transparent;
+  padding: 0 0.5rem;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: #475569;
+  text-align: center;
+}
+
+.dark .prose-ruan blockquote.ruan-figure-caption {
+  background: transparent;
+  color: #94a3b8;
+}
+
+/* Structured Obsidian Callouts (hairline border, zero thick left stripe) */
+.prose-ruan .ruan-callout {
+  margin: 1.35rem 0;
+  border-radius: 0.625rem;
+  border: 1px solid #e2e8f0;
+  background-color: #f8fafc;
+  padding: 0.9rem 1.15rem;
+}
+
+.dark .prose-ruan .ruan-callout {
+  border-color: #1e293b;
+  background-color: rgba(15, 23, 42, 0.72);
+}
+
+.prose-ruan .ruan-callout-important {
+  border-color: #bae6fd;
+  background-color: rgba(240, 249, 255, 0.82);
+}
+
+.dark .prose-ruan .ruan-callout-important {
+  border-color: rgba(14, 165, 233, 0.32);
+  background-color: rgba(12, 74, 110, 0.22);
+}
+
+.prose-ruan .ruan-callout-tip {
+  border-color: #a7f3d0;
+  background-color: rgba(236, 253, 245, 0.8);
+}
+
+.dark .prose-ruan .ruan-callout-tip {
+  border-color: rgba(16, 185, 129, 0.3);
+  background-color: rgba(6, 78, 59, 0.2);
+}
+
+.prose-ruan .ruan-callout-warning {
+  border-color: #fde68a;
+  background-color: rgba(255, 251, 235, 0.85);
+}
+
+.dark .prose-ruan .ruan-callout-warning {
+  border-color: rgba(245, 158, 11, 0.35);
+  background-color: rgba(120, 53, 15, 0.2);
+}
+
+.prose-ruan .ruan-callout-title {
+  font-family: var(--font-display);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #0f172a;
+  margin-bottom: 0.35rem;
+}
+
+.dark .prose-ruan .ruan-callout-title {
+  color: #f8fafc;
+}
+
+.prose-ruan .ruan-callout-important .ruan-callout-title {
+  color: #0369a1;
+}
+
+.dark .prose-ruan .ruan-callout-important .ruan-callout-title {
+  color: #38bdf8;
+}
+
+.prose-ruan .ruan-callout-tip .ruan-callout-title {
+  color: #047857;
+}
+
+.dark .prose-ruan .ruan-callout-tip .ruan-callout-title {
+  color: #34d399;
+}
+
+.prose-ruan .ruan-callout-warning .ruan-callout-title {
+  color: #b45309;
+}
+
+.dark .prose-ruan .ruan-callout-warning .ruan-callout-title {
+  color: #fbbf24;
+}
+
+.prose-ruan .ruan-callout-body {
+  font-size: 0.94em;
+  line-height: 1.68;
+}
+
+.prose-ruan .ruan-callout-body > :first-child {
+  margin-top: 0;
+}
+
+.prose-ruan .ruan-callout-body > :last-child {
+  margin-bottom: 0;
+}
+
+.prose-ruan .ruan-table {
+  width: 100%;
+  margin: 1.5rem 0;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.89rem;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.5rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.dark .prose-ruan .ruan-table {
+  border-color: #1e293b;
+}
+
+.prose-ruan .ruan-table thead {
+  background-color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #1e293b;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.dark .prose-ruan .ruan-table thead {
+  background-color: #0f172a;
+  color: #e2e8f0;
+  border-bottom-color: #1e293b;
+}
+
+.prose-ruan .ruan-table th {
+  padding: 0.7rem 0.95rem;
+  white-space: nowrap;
+}
+
+.prose-ruan .ruan-table td {
+  padding: 0.72rem 0.95rem;
+  border-top: 1px solid #e2e8f0;
+  color: #334155;
+  vertical-align: middle;
+  line-height: 1.65;
+}
+
+.prose-ruan .ruan-table tbody tr:nth-child(even) {
+  background-color: rgba(248, 250, 252, 0.65);
+}
+
+.dark .prose-ruan .ruan-table td {
+  border-top-color: #1e293b;
+  color: #cbd5e1;
+}
+
+.dark .prose-ruan .ruan-table tbody tr:nth-child(even) {
+  background-color: rgba(15, 23, 42, 0.42);
+}
+
+.prose-ruan a.ruan-wikilink,
+.prose-ruan a.ruan-anchor,
+.prose-ruan a.ruan-extlink {
+  font-weight: 500;
+  color: #0369a1;
+  text-decoration: underline;
+  text-decoration-color: #7dd3fc;
+  text-underline-offset: 4px;
+  transition: color 150ms ease;
+}
+
+.prose-ruan a.ruan-wikilink:hover,
+.prose-ruan a.ruan-anchor:hover,
+.prose-ruan a.ruan-extlink:hover {
+  color: #075985;
+}
+
+.dark .prose-ruan a.ruan-wikilink,
+.dark .prose-ruan a.ruan-anchor,
+.dark .prose-ruan a.ruan-extlink {
+  color: #38bdf8;
+  text-decoration-color: #0369a1;
+}
+
+.dark .prose-ruan a.ruan-wikilink:hover,
+.dark .prose-ruan a.ruan-anchor:hover,
+.dark .prose-ruan a.ruan-extlink:hover {
+  color: #7dd3fc;
+}
+
+.prose-ruan :not(pre) > code {
+  border-radius: 0.25rem;
+  background-color: #f1f5f9;
+  padding: 0.125rem 0.375rem;
+  font-size: 0.86em;
+  color: #1e293b;
+}
+
+.dark .prose-ruan :not(pre) > code {
+  background-color: rgba(30, 41, 59, 0.8);
+  color: #e2e8f0;
+}
+
+.prose-ruan .ruan-code-block {
+  position: relative;
+  margin: 1.25rem 0;
+}
+
+.prose-ruan pre {
+  margin: 0;
+  overflow-x: auto;
+  border-radius: 0.5rem;
+  border: 1px solid #e2e8f0;
+  background-color: #f8fafc;
+  padding: 1rem 1.15rem;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #1e293b;
+}
+
+.dark .prose-ruan pre {
+  border-color: #1e293b;
+  background-color: #0f172a;
+  color: #e2e8f0;
+}
+
+/* Display formula container + Copy LaTeX affordance */
+.prose-ruan .ruan-math-block {
+  display: block;
+  position: relative;
+  margin: 1.35rem 0;
+  border-radius: 0.625rem;
+  border: 1px solid #e2e8f0;
+  background-color: #f8fafc;
+  padding: 0.95rem 1.25rem;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.prose-ruan .ruan-math-block:hover {
+  border-color: #cbd5e1;
+}
+
+.dark .prose-ruan .ruan-math-block {
+  border-color: #1e293b;
+  background-color: rgba(15, 23, 42, 0.72);
+}
+
+.dark .prose-ruan .ruan-math-block:hover {
+  border-color: #334155;
+}
+
+.prose-ruan .ruan-copy-btn {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.5rem;
+  border-radius: 0.375rem;
+  border: 1px solid #cbd5e1;
+  background-color: rgba(255, 255, 255, 0.92);
+  padding: 0.18rem 0.5rem;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #475569;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.prose-ruan .ruan-math-block:hover .ruan-copy-btn,
+.prose-ruan .ruan-math-block:focus-within .ruan-copy-btn,
+.prose-ruan .ruan-code-block:hover .ruan-copy-btn,
+.prose-ruan .ruan-code-block:focus-within .ruan-copy-btn,
+.prose-ruan .ruan-copy-btn[data-copied="true"] {
+  opacity: 1;
+}
+
+.prose-ruan .ruan-copy-btn:hover {
+  color: #0f172a;
+  border-color: #94a3b8;
+}
+
+.dark .prose-ruan .ruan-copy-btn {
+  border-color: #334155;
+  background-color: rgba(15, 23, 42, 0.92);
+  color: #94a3b8;
+}
+
+.dark .prose-ruan .ruan-copy-btn:hover {
+  color: #f8fafc;
+  border-color: #475569;
+}
+
+/* KaTeX typography & overflow containment */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0.2rem;
+  margin: 0;
+  color: #0f172a;
+}
+
+.dark .katex-display {
+  color: #f8fafc;
+}
+
+.katex-display > .katex {
+  font-size: calc(1em * var(--ruan-math-scale, 1.12));
+  line-height: 1.45;
+}
+
+.prose-ruan p .katex,
+.prose-ruan li .katex,
+.prose-ruan td .katex {
+  font-size: calc(0.96em * var(--ruan-math-scale, 1.12));
+  padding: 0 0.08em;
+  color: #0f172a;
+}
+
+.dark .prose-ruan p .katex,
+.dark .prose-ruan li .katex,
+.dark .prose-ruan td .katex {
+  color: #f8fafc;
+}
+
+@media (hover: none) {
+  .prose-ruan .ruan-copy-btn {
+    opacity: 0.88;
+  }
+}
+
+/* Clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.6);
+}
