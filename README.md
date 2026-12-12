@@ -13,7 +13,7 @@ Open `http://localhost:3000`.
 
 ## Deploying to GitHub Pages (`*.github.io`)
 
-1. Push this repository to GitHub (e.g. `priyankparan/Ruan`).
+1. Push this repository to GitHub (`Ruan-Notes/Ruan-Notes.github.io`).
 2. In GitHub **Settings → Pages**, set **Source** to **GitHub Actions**.
 3. The included `.github/workflows/deploy-pages.yml` workflow automatically runs tests, pre-builds the vault manifest and full-text search index from `Ruan-Annotations`, compiles the static site (`npm run build:pages`), and deploys it to GitHub Pages on every push and daily at `04:00 UTC`.
 

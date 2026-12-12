@@ -633,12 +633,12 @@ export function SiteHome({
 
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
             <a
-              href="https://github.com/priyankparan/Ruan"
+              href="https://github.com/Ruan-Notes/Ruan-Notes.github.io"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 font-medium ruan-text hover:opacity-80"
             >
-              <span>priyankparan/Ruan</span>
+              <span>Ruan-Notes/Ruan-Notes.github.io</span>
               <ExternalLink className="h-3 w-3 ruan-text-subtle" />
             </a>
             <a

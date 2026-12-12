@@ -106,10 +106,10 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 const REPOSITORIES = [
   {
-    name: 'priyankparan/Ruan',
+    name: 'Ruan-Notes/Ruan-Notes.github.io',
     role: 'Website Source',
     description: 'Source code, security architecture, and web platform releases.',
-    url: 'https://github.com/priyankparan/Ruan',
+    url: 'https://github.com/Ruan-Notes/Ruan-Notes.github.io',
   },
   {
     name: 'priyankparan/Ruan-Annotations',
