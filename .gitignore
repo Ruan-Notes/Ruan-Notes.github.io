@@ -1,0 +1,12 @@
+build/
+dist/
+node_modules/
+src-tauri/target/
+src-tauri/gen/android/
+*.apk
+*.aab
+*.AppImage
+*.log
+__pycache__/
+*.pyc
+.DS_Store
