@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Menu,
+  Printer,
   Search,
   Settings,
   Sparkles,
@@ -19,7 +20,7 @@ import type {
   VaultManifest,
 } from './types/vault';
 import { formatHeadingDisplayText, formatNoteTitle } from './utils/vaultLinks';
-import { fetchManifest, fetchNote, syncVault } from './utils/vaultClient';
+import { ensureBackgroundSearchIndex, fetchManifest, fetchNote, syncVault } from './utils/vaultClient';
 import {
   clearCompiledCache,
   compileMarkdownAsync,
@@ -44,6 +45,7 @@ const SettingsModal = lazy(() =>
 const STORAGE_KEYS = {
   theme: 'ruan_theme',
   activePath: 'ruan_active_path',
+  recent: 'ruan_recent_paths',
   completed: 'ruan_completed_paths',
   bookmarks: 'ruan_bookmarked_paths',
   readerPrefs: 'ruan_reader_prefs',
@@ -110,6 +112,17 @@ function readStringSet(key: string): Set<string> {
   }
 }
 
+function readRecentPaths(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.recent);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean).slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
 function readInitialRoute(): { view: 'home' | 'reader'; hashPath: string | null } {
   try {
     const hash = window.location.hash || '';
@@ -143,6 +156,7 @@ export function App() {
   const [noteLoading, setNoteLoading] = useState(true);
   const [noteError, setNoteError] = useState<string | null>(null);
 
+  const [recentPaths, setRecentPaths] = useState<string[]>(() => readRecentPaths());
   const [completedPaths, setCompletedPaths] = useState<Set<string>>(() =>
     readStringSet(STORAGE_KEYS.completed)
   );
@@ -152,6 +166,7 @@ export function App() {
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState<string | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
@@ -227,6 +242,10 @@ export function App() {
     localStorage.setItem(STORAGE_KEYS.activePath, activePath);
   }, [activePath]);
 
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.recent, JSON.stringify(recentPaths));
+  }, [recentPaths]);
+
   // Keep browser Back/Forward hash navigation synced between Website Home and Reader
   useEffect(() => {
     const onHashChange = () => {
@@ -280,6 +299,7 @@ export function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSettingsOpen(false);
+        setSearchInitialQuery(undefined);
         setSearchOpen((prev) => !prev);
       } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
@@ -318,6 +338,36 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  // Automatically load full-text search index in idle background once manifest is ready
+  useEffect(() => {
+    if (!manifest) return;
+    let cancelled = false;
+    const startBgIndex = () => {
+      if (!cancelled) {
+        void ensureBackgroundSearchIndex(manifest);
+      }
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(startBgIndex, { timeout: 1800 });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+
+    const timer = setTimeout(startBgIndex, 800);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [manifest]);
 
   // Load active note when in Reader mode
   useEffect(() => {
@@ -427,6 +477,7 @@ export function App() {
 
   const navigateToNote = useCallback((path: string, headingSlug?: string) => {
     setActivePath(path);
+    setRecentPaths((prev) => [path, ...prev.filter((p) => p !== path)].slice(0, 6));
     setPendingAnchor(headingSlug ?? null);
     setView('reader');
     const nextHash = `#/read/${encodeURIComponent(path)}`;
@@ -446,11 +497,16 @@ export function App() {
   }, []);
 
   const handleOpenReader = useCallback(
-    (path?: string) => {
-      navigateToNote(path || activePath);
+    (path?: string, headingSlug?: string) => {
+      navigateToNote(path || activePath, headingSlug);
     },
     [activePath, navigateToNote]
   );
+
+  const handleOpenSearch = useCallback((initialQuery?: string) => {
+    setSearchInitialQuery(initialQuery);
+    setSearchOpen(true);
+  }, []);
 
   const handleSyncVault = async () => {
     setSyncing(true);
@@ -573,14 +629,18 @@ export function App() {
     });
   };
 
-  const toggleBookmarked = () => {
-    setBookmarkedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(activePath)) next.delete(activePath);
-      else next.add(activePath);
-      return next;
-    });
-  };
+  const toggleBookmarked = useCallback(
+    (targetPath?: string) => {
+      const pathToToggle = targetPath || activePath;
+      setBookmarkedPaths((prev) => {
+        const next = new Set(prev);
+        if (next.has(pathToToggle)) next.delete(pathToToggle);
+        else next.add(pathToToggle);
+        return next;
+      });
+    },
+    [activePath]
+  );
 
   const tocHeadings = useMemo(
     () => (noteDoc?.headings ?? []).filter((h) => h.level >= 2 && h.level <= 3),
@@ -664,8 +724,12 @@ export function App() {
         <Suspense fallback={null}>
           <SearchModal
             open={searchOpen}
+            initialQuery={searchInitialQuery}
             manifest={manifest}
-            onClose={() => setSearchOpen(false)}
+            onClose={() => {
+              setSearchOpen(false);
+              setSearchInitialQuery(undefined);
+            }}
             onSelectHit={(path, headingSlug) => navigateToNote(path, headingSlug)}
           />
         </Suspense>
@@ -700,13 +764,13 @@ export function App() {
         <SiteHome
           manifest={manifest}
           activePath={activePath}
-          theme={theme}
+          recentPaths={recentPaths}
           completedPaths={completedPaths}
           bookmarkedPaths={bookmarkedPaths}
-          onSelectTheme={setTheme}
           onOpenReader={handleOpenReader}
-          onOpenSearch={() => setSearchOpen(true)}
+          onOpenSearch={handleOpenSearch}
           onOpenSettings={handleOpenSettings}
+          onToggleBookmark={(p) => toggleBookmarked(p)}
         />
         {sharedOverlays}
       </>
@@ -728,7 +792,7 @@ export function App() {
       />
 
       <div className="flex-1 min-w-0 flex flex-col h-full">
-        <header className="h-14 shrink-0 border-b ruan-border ruan-canvas px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="ruan-no-print h-14 shrink-0 border-b ruan-border ruan-canvas px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -771,15 +835,26 @@ export function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setSearchOpen(true)}
-              className="inline-flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs ruan-btn whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => handleOpenSearch()}
+              className="inline-flex items-center gap-2 rounded-md px-2 sm:px-2.5 py-1.5 text-xs ruan-btn whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Search className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Search</span>
               <kbd className="hidden md:inline font-mono text-[10px] ruan-text-subtle">⌘K</kbd>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              aria-label="Print or save PDF"
+              title="Print or save chapter as PDF"
+              className="inline-flex items-center gap-1.5 rounded-md px-2 sm:px-2.5 py-1.5 text-xs ruan-btn whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Print</span>
             </button>
 
             {currentSubject?.cheatsheet && (
@@ -1010,10 +1085,10 @@ export function App() {
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="ruan-no-print flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={toggleBookmarked}
+                          onClick={() => toggleBookmarked()}
                           className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                             isBookmarked
                               ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-300'
@@ -1050,7 +1125,7 @@ export function App() {
                     />
 
                     {(prevChapter || nextChapter) && (
-                      <div className="mt-12 pt-6 border-t ruan-border flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                      <div className="ruan-no-print mt-12 pt-6 border-t ruan-border flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                         {prevChapter ? (
                           <button
                             type="button"
@@ -1134,7 +1209,7 @@ export function App() {
               onClick={() => readerScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
               aria-label="Back to top"
               title="Back to top"
-              className="fixed bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shadow-sm ruan-btn cursor-pointer"
+              className="ruan-no-print fixed bottom-5 right-6 z-20 inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shadow-sm ruan-btn cursor-pointer"
             >
               <ArrowUp className="h-3.5 w-3.5" />
               <span>Top</span>

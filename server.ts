@@ -10,7 +10,6 @@ import type {
   FileEntry,
   NoteDocument,
   NoteFrontmatter,
-  SearchHit,
   SyncReport,
   VaultManifest,
 } from './src/types/vault.js';
@@ -28,6 +27,7 @@ import {
   validateAssetMagicBytes,
   validateSafeVaultPath,
 } from './src/utils/security.js';
+import { searchVaultRecords } from './src/utils/searchEngine.js';
 
 export {
   isAllowedOutboundGitHubUrl,
@@ -642,61 +642,12 @@ export async function createApp() {
       });
     }
 
-    const qLower = query.toLowerCase();
-    const hits: SearchHit[] = [];
-    const seenPaths = new Set<string>();
-
-    for (const entry of entries) {
-      if (hits.length >= 60) break;
-      const cleanName = entry.name.replace(/\.md$/i, '').replace(/-/g, ' ');
-      if (cleanName.toLowerCase().includes(qLower) || entry.path.toLowerCase().includes(qLower)) {
-        const parts = entry.path.split('/');
-        hits.push({
-          path: entry.path,
-          name: entry.name,
-          subject: parts.length > 1 ? parts[0] : null,
-          matchType: 'title',
-          snippet: entry.path,
-        });
-        seenPaths.add(entry.path);
-      }
-    }
-
-    for (const entry of entries) {
-      if (hits.length >= 60) break;
-      const cached = noteCache.get(entry.path);
-      if (!cached) continue;
-      const doc = cached.doc;
-
-      const headingHit = doc.headings.find((h) => h.text.toLowerCase().includes(qLower));
-      if (headingHit && !seenPaths.has(entry.path)) {
-        hits.push({
-          path: entry.path,
-          name: entry.name,
-          subject: doc.subject,
-          matchType: 'heading',
-          snippet: headingHit.text,
-          headingSlug: headingHit.slug,
-        });
-        seenPaths.add(entry.path);
-        continue;
-      }
-
-      const idx = doc.body.toLowerCase().indexOf(qLower);
-      if (idx !== -1 && !seenPaths.has(entry.path)) {
-        const start = Math.max(0, idx - 56);
-        const end = Math.min(doc.body.length, idx + query.length + 110);
-        const rawSnippet = doc.body.slice(start, end).replace(/\s+/g, ' ').trim();
-        hits.push({
-          path: entry.path,
-          name: entry.name,
-          subject: doc.subject,
-          matchType: 'content',
-          snippet: `${start > 0 ? '...' : ''}${rawSnippet}${end < doc.body.length ? '...' : ''}`,
-        });
-        seenPaths.add(entry.path);
-      }
-    }
+    const hits = searchVaultRecords({
+      entries,
+      getRecord: (p) => noteCache.get(p)?.doc,
+      query,
+      limit: 60,
+    });
 
     return res.json({
       hits,

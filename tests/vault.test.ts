@@ -14,6 +14,12 @@ import {
   slugifyHeading,
 } from '../src/utils/vaultLinks.js';
 import { compileMarkdownToSections } from '../src/utils/markdownCompiler.js';
+import {
+  searchVaultRecords,
+  splitHighlightSegments,
+  tokenizeSearchQuery,
+  type SearchableNoteRecord,
+} from '../src/utils/searchEngine.js';
 import { FALLBACK_MANIFEST } from '../src/data/fallbackVault.js';
 
 test('slugifyHeading strips formatting and inline LaTeX cleanly', () => {
@@ -308,6 +314,110 @@ test('buildManifestFromTree and parseNoteDocument safely organize notes, assets,
   assert.equal(doc.headings.length, 2);
   assert.equal(doc.headings[1].slug, '21-load-line');
 });
+
+test('searchVaultRecords supports multi-word concept queries, typo tolerance, and snippet ranking', () => {
+  const entries = [
+    {
+      path: 'Analog Electronics/01-Diode-Fundamentals.md',
+      name: '01-Diode-Fundamentals.md',
+      size: 1000,
+    },
+    {
+      path: 'Analog Electronics/04-MOSFET-Basics.md',
+      name: '04-MOSFET-Basics.md',
+      size: 1000,
+    },
+    {
+      path: 'Control Systems/05-Frequency-Response.md',
+      name: '05-Frequency-Response.md',
+      size: 1000,
+    },
+  ];
+
+  const records: Record<string, SearchableNoteRecord> = {
+    'Analog Electronics/01-Diode-Fundamentals.md': {
+      subject: 'Analog Electronics',
+      headings: [
+        { text: '1.1 Shockley Diode Equation', slug: '11-shockley-diode-equation' },
+        { text: '1.2 Forward Resistance', slug: '12-forward-resistance' },
+      ],
+      body: 'The Shockley equation relates diode current to thermal voltage and forward dynamic resistance.',
+    },
+    'Analog Electronics/04-MOSFET-Basics.md': {
+      subject: 'Analog Electronics',
+      headings: [{ text: '4.1 Threshold Voltage and Saturation', slug: '41-threshold-voltage-and-saturation' }],
+      body: 'In a MOSFET amplifier, channel length modulation sets output resistance.',
+    },
+    'Control Systems/05-Frequency-Response.md': {
+      subject: 'Control Systems',
+      headings: [{ text: '5.2 Nyquist Stability Criterion', slug: '52-nyquist-stability-criterion' }],
+      body: 'Nyquist plots encircle the minus one point to determine closed-loop stability.',
+    },
+  };
+
+  assert.deepEqual(tokenizeSearchQuery('  Shockley, diode!! + resistance  '), [
+    'shockley',
+    'diode',
+    'resistance',
+  ]);
+
+  // Multi-word query ranks the note covering all tokens first
+  const multiHits = searchVaultRecords({
+    entries,
+    getRecord: (p) => records[p],
+    query: 'diode forward resistance',
+  });
+  assert.equal(multiHits.length >= 1, true);
+  assert.equal(multiHits[0].path, 'Analog Electronics/01-Diode-Fundamentals.md');
+
+  // Typo-tolerant queries match despite minor misspellings
+  const shocklyHits = searchVaultRecords({
+    entries,
+    getRecord: (p) => records[p],
+    query: 'shockly diode',
+  });
+  assert.equal(shocklyHits[0]?.path, 'Analog Electronics/01-Diode-Fundamentals.md');
+  assert.equal(shocklyHits[0]?.headingSlug, '11-shockley-diode-equation');
+
+  const mosfetHits = searchVaultRecords({
+    entries,
+    getRecord: (p) => records[p],
+    query: 'mosffet',
+  });
+  assert.equal(mosfetHits[0]?.path, 'Analog Electronics/04-MOSFET-Basics.md');
+
+  const nyquistHits = searchVaultRecords({
+    entries,
+    getRecord: (p) => records[p],
+    query: 'nyqist',
+  });
+  assert.equal(nyquistHits[0]?.path, 'Control Systems/05-Frequency-Response.md');
+
+  // Unrelated gibberish should return empty
+  const none = searchVaultRecords({
+    entries,
+    getRecord: (p) => records[p],
+    query: 'zzzzqwerty xyzabc',
+  });
+  assert.equal(none.length, 0);
+});
+
+test('splitHighlightSegments splits case-insensitively without corrupting surrounding text', () => {
+  const segments = splitHighlightSegments('The Shockley diode equation uses V_T.', [
+    'diode',
+    'shockley',
+    'Shockley',
+    'a',
+  ]);
+  assert.deepEqual(segments, [
+    { text: 'The ', highlighted: false },
+    { text: 'Shockley', highlighted: true },
+    { text: ' ', highlighted: false },
+    { text: 'diode', highlighted: true },
+    { text: ' equation uses V_T.', highlighted: false },
+  ]);
+});
+
 
 
 

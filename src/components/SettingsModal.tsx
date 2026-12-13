@@ -277,9 +277,11 @@ export function SettingsModal({
               <>
                 <section>
                   <div className="mb-3">
-                    <h3 className="text-sm font-semibold ruan-text-heading">Theme</h3>
+                    <h3 className="text-sm font-semibold ruan-text-heading">
+                      Background &amp; Theme
+                    </h3>
                     <p className="text-xs ruan-text-muted mt-0.5">
-                      Choose a surface palette tailored to your lighting and display panel.
+                      Choose a color background tailored to your lighting and display panel.
                     </p>
                   </div>
 

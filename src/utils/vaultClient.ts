@@ -13,6 +13,7 @@ import {
   validateAssetMagicBytes,
   validateSafeVaultPath,
 } from './security';
+import { searchVaultRecords } from './searchEngine';
 
 const GITHUB_OWNER = import.meta.env.VITE_VAULT_GITHUB_OWNER || 'priyankparan';
 const GITHUB_REPO = import.meta.env.VITE_VAULT_GITHUB_REPO || 'Ruan-Annotations';
@@ -42,6 +43,7 @@ const noteFetchInFlight = new Map<string, Promise<NoteDocument>>();
 const assetUrlCache = new Map<string, string>();
 const assetFetchInFlight = new Map<string, Promise<string | null>>();
 let staticIndexPromise: Promise<void> | null = null;
+let backgroundIndexPromise: Promise<{ indexed: number; total: number }> | null = null;
 
 function isConfiguredStaticMode(): boolean {
   if (import.meta.env.VITE_STATIC_SITE === 'true' || detectedStaticBackend) {
@@ -429,60 +431,12 @@ export async function searchVault(
     return { hits: [], indexedCount, totalNotes: entries.length };
   }
 
-  const qLower = trimmed.toLowerCase();
-  const hits: SearchHit[] = [];
-  const seenPaths = new Set<string>();
-
-  for (const entry of entries) {
-    if (hits.length >= 60) break;
-    const cleanName = entry.name.replace(/\.md$/i, '').replace(/-/g, ' ');
-    if (cleanName.toLowerCase().includes(qLower) || entry.path.toLowerCase().includes(qLower)) {
-      const parts = entry.path.split('/');
-      hits.push({
-        path: entry.path,
-        name: entry.name,
-        subject: parts.length > 1 ? parts[0] : null,
-        matchType: 'title',
-        snippet: entry.path,
-      });
-      seenPaths.add(entry.path);
-    }
-  }
-
-  for (const entry of entries) {
-    if (hits.length >= 60) break;
-    const record = staticNoteIndex.get(entry.path);
-    if (!record) continue;
-
-    const headingHit = record.headings.find((h) => h.text.toLowerCase().includes(qLower));
-    if (headingHit && !seenPaths.has(entry.path)) {
-      hits.push({
-        path: entry.path,
-        name: entry.name,
-        subject: record.subject,
-        matchType: 'heading',
-        snippet: headingHit.text,
-        headingSlug: headingHit.slug,
-      });
-      seenPaths.add(entry.path);
-      continue;
-    }
-
-    const idx = record.body.toLowerCase().indexOf(qLower);
-    if (idx !== -1 && !seenPaths.has(entry.path)) {
-      const start = Math.max(0, idx - 56);
-      const end = Math.min(record.body.length, idx + trimmed.length + 110);
-      const rawSnippet = record.body.slice(start, end).replace(/\s+/g, ' ').trim();
-      hits.push({
-        path: entry.path,
-        name: entry.name,
-        subject: record.subject,
-        matchType: 'content',
-        snippet: `${start > 0 ? '...' : ''}${rawSnippet}${end < record.body.length ? '...' : ''}`,
-      });
-      seenPaths.add(entry.path);
-    }
-  }
+  const hits = searchVaultRecords({
+    entries,
+    getRecord: (path) => staticNoteIndex.get(path),
+    query: trimmed,
+    limit: 60,
+  });
 
   return { hits, indexedCount, totalNotes: entries.length };
 }
@@ -519,6 +473,42 @@ export async function indexAllVaultNotes(
 
   const indexed = entries.reduce((sum, entry) => sum + (staticNoteIndex.has(entry.path) ? 1 : 0), 0);
   return { indexed, total: entries.length };
+}
+
+export function ensureBackgroundSearchIndex(
+  manifest: VaultManifest | null
+): Promise<{ indexed: number; total: number }> {
+  if (backgroundIndexPromise) return backgroundIndexPromise;
+
+  backgroundIndexPromise = (async () => {
+    try {
+      if (!isConfiguredStaticMode()) {
+        const probe = await searchVault('', '', manifest);
+        if (probe.totalNotes > 0 && probe.indexedCount >= probe.totalNotes) {
+          return { indexed: probe.indexedCount, total: probe.totalNotes };
+        }
+        return await indexAllVaultNotes(manifest);
+      }
+
+      const activeManifest = manifest || (await loadStaticManifest());
+      await ensurePrebuiltStaticSearchIndex();
+
+      const entries = getAllMarkdownEntries(activeManifest);
+      const alreadyIndexed = entries.reduce(
+        (sum, entry) => sum + (staticNoteIndex.has(entry.path) ? 1 : 0),
+        0
+      );
+      if (entries.length > 0 && alreadyIndexed >= entries.length) {
+        return { indexed: alreadyIndexed, total: entries.length };
+      }
+
+      return await indexAllVaultNotes(activeManifest);
+    } catch {
+      return { indexed: 0, total: 0 };
+    }
+  })();
+
+  return backgroundIndexPromise;
 }
 
 export async function syncVault(currentManifest: VaultManifest | null): Promise<SyncReport> {

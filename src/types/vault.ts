@@ -59,6 +59,8 @@ export interface SearchHit {
   matchType: 'title' | 'heading' | 'content';
   snippet: string;
   headingSlug?: string;
+  matchedTerms?: string[];
+  score?: number;
 }
 
 export interface SyncReport {
